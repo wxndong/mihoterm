@@ -99,10 +99,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             runtime_root,
             state_root,
         }) => {
-            detach_supervisor()?;
-            let manager = SessionManager::with_state(&runtime_root, &state_root)?;
-            manager.supervise(&profile, &profile_path, &mihomo).await?;
-            return Ok(());
+            let result = async {
+                detach_supervisor()?;
+                let manager = SessionManager::with_state(&runtime_root, &state_root)?;
+                manager.supervise(&profile, &profile_path, &mihomo).await
+            }
+            .await;
+            if let Err(error) = &result {
+                // The starter closes this pipe as soon as the session is ready.
+                // Never pass through raw subprocess or controller diagnostics.
+                let _ = serde_json::to_writer(io::stdout().lock(), error);
+            }
+            return result.map_err(Into::into);
         }
         Some(Command::Network {
             command: NetworkCommand::Client,
@@ -450,7 +458,7 @@ async fn ensure_session(
         .arg("--state-root")
         .arg(paths.state_dir())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(50);
@@ -466,10 +474,16 @@ async fn ensure_session(
             }
             Ok(None) => {
                 if let Some(status) = launcher_status.as_ref() {
-                    return Err(RuntimeError::UnexpectedExit {
-                        code: status.code(),
-                    }
-                    .into());
+                    // Only read after exit, when the launcher has closed its
+                    // end. Reject malformed or unrecognized diagnostics.
+                    let error = child.stdout.take().and_then(|pipe| {
+                        serde_json::from_reader::<_, RuntimeError>(io::Read::take(pipe, 1024)).ok()
+                    });
+                    return Err(error
+                        .unwrap_or(RuntimeError::UnexpectedExit {
+                            code: status.code(),
+                        })
+                        .into());
                 }
             }
             Err(RuntimeError::SessionBusy) => {}
@@ -847,7 +861,7 @@ async fn run_network(
             let (scope, path) = enroll(profile, nodes)?;
             let count = manager.configure_peer(Some((&scope, &path)))?;
             println!(
-                "Enrolled {count} upstream nodes across all groups. Downloads using them also count."
+                "Network preference saved | {count} selected | Downloads through selected nodes also count."
             );
         }
         NetworkCommand::Disable => {

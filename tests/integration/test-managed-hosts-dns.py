@@ -193,6 +193,7 @@ def main():
         run('profile', 'add', 'fixture', '--url-file', str(url_file))
         blocked = run('start', 'fixture', '--mihomo', str(args.mihomo.resolve()), check=False)
         assert blocked.returncode != 0, 'DNS port collision was incorrectly reported as a successful start'
+        assert f'required local DNS listener 127.0.0.1:{listener_port} cannot be reserved' in blocked.stderr
         assert not (base / 'runtime/session.json').exists(), 'failed start left an active session'
         print('PASS occupied DNS port rejects start safely', flush=True)
         reservation.close()

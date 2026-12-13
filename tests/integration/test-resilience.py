@@ -297,6 +297,7 @@ def main():
             occupied.listen(1)
             blocked = run("start", "fixture", "--mihomo", str(args.mihomo.resolve()), check=False)
             assert blocked.returncode != 0, "occupied endpoint must fail, not choose a new port"
+            assert "failed to reserve isolated loopback ports" in blocked.stderr
             assert not (base / "runtime/session.json").exists()
             assert (base / "state/endpoint.json").read_bytes() == endpoint_before
         results.append("occupied saved port fails without changing endpoint identity: PASS")

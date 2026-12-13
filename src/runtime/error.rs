@@ -1,6 +1,8 @@
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+// The private launcher channel transmits only these structured errors. Keep
+// raw core output, profile contents and credentials out of this type.
+#[derive(Debug, Error, serde::Serialize, serde::Deserialize)]
 pub enum RuntimeError {
     #[error("invalid network scope. Select supported TCP nodes without a chained dialer")]
     PeerSettings,

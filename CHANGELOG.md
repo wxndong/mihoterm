@@ -13,6 +13,11 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   switch how Mihomo reaches selected TCP nodes. The desktop client supports
   several SSH hosts, automatic recovery, and a shared transfer budget.
 
+### Fixed
+
+- Report the specific supervisor error when a background start fails, including
+  an occupied required DNS listener. Raw core logs stay private.
+
 ## [0.1.3] - 2026-11-22
 
 ### Fixed

@@ -175,7 +175,7 @@ pub fn preview(settings: &Settings, profile: &Path) -> Result<String, Error> {
         }
     }
     let mut lines = vec![format!(
-        "{} eligible nodes | sharing follows each node across all groups, including GLOBAL",
+        "Eligible nodes ({}) | sharing follows each node across all groups, including GLOBAL",
         targets.len()
     )];
     for node in targets {
@@ -241,7 +241,7 @@ pub async fn report(
     let scope = if settings.nodes.is_empty() {
         "all eligible nodes".to_owned()
     } else {
-        format!("{} named nodes", settings.nodes.len())
+        format!("{} selected", settings.nodes.len())
     };
     let preference = if settings.preference == Preference::Server {
         "server"
