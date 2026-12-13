@@ -135,6 +135,28 @@ impl SessionManager {
         self.active_locked()
     }
 
+    pub fn configure_peer(
+        &self,
+        enrollment: Option<(&super::peer::Settings, &Path)>,
+    ) -> Result<usize, RuntimeError> {
+        let _lock = try_acquire_lock(&self.root)?;
+        if self.active_locked()?.is_some() {
+            return Err(RuntimeError::SessionAlreadyRunning);
+        }
+        super::peer::configure(&self.state_root, enrollment)
+    }
+
+    /// A path preference is independent of Mihomo's rule mode and selectors.
+    pub fn select_network(&self, preference: super::peer::Preference) -> Result<(), RuntimeError> {
+        let _lock = try_acquire_lock(&self.root)?;
+        super::peer::select(&self.state_root, preference)
+    }
+
+    pub fn toggle_network(&self, profile: &str) -> Result<super::peer::Preference, RuntimeError> {
+        let _lock = try_acquire_lock(&self.root)?;
+        super::peer::toggle(&self.state_root, profile)
+    }
+
     pub async fn supervise(
         &self,
         profile: &str,
@@ -155,7 +177,7 @@ impl SessionManager {
 
         let mut runtime = ManagedRuntime::start_with_mode(
             mihomo,
-            profile_path,
+            (profile, profile_path),
             &self.root,
             mode,
             &self.state_root.join("endpoint.json"),
@@ -194,10 +216,27 @@ impl SessionManager {
             ),
         };
         validate_record(&self.root, &record)?;
+        let transport = runtime
+            .peer
+            .take()
+            .map(|peer| {
+                runtime
+                    .api_client(Duration::from_secs(2))
+                    .map(|api| (peer, api))
+            })
+            .transpose()?;
         write_record(&self.root, &record)?;
         drop(lock);
 
-        let supervision_result = self.supervision_loop(&mut runtime, &mut record).await;
+        let supervision_result = if let Some((peer, api)) = transport {
+            let dir = runtime.runtime_directory().to_path_buf();
+            tokio::select! {
+                result = self.supervision_loop(&mut runtime, &mut record) => result,
+                () = peer.supervise(api, dir) => Err(RuntimeError::PeerUnavailable),
+            }
+        } else {
+            self.supervision_loop(&mut runtime, &mut record).await
+        };
         let stop_result = runtime.stop();
         let cleanup_result = self.remove_owned_session(&record);
         match supervision_result {
@@ -777,6 +816,7 @@ impl SessionManager {
             &record.proxy_password,
             mode,
         )?;
+        let next = super::peer::project(&self.state_root, &record.runtime_dir, profile, next)?;
         let next = super::tun::TunSettings::load(&self.state_root)?.apply(next)?;
         let next = String::from_utf8(next).map_err(|_| RuntimeError::ConfigurationSerialization)?;
         let runtime_config = record.runtime_dir.join("runtime.yaml");

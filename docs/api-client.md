@@ -3,7 +3,9 @@
 The API client is the only module allowed to construct external-controller
 requests. It supports version, runtime configuration, and proxy snapshots,
 plus focused proxy selection, mode changes, managed configuration reloads,
-and delay probes.
+delay probes, and upstream address lookups. When network lending is enabled,
+the managed client can query `/dns/query` for A and AAAA records. It accepts
+numeric addresses matching the requested family.
 
 ## Controller URL
 

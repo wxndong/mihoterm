@@ -7,6 +7,12 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- [Desktop network lending](docs/network.md) for managed profiles. Use `n` to
+  switch how Mihomo reaches selected TCP nodes. The desktop client supports
+  several SSH hosts, automatic recovery, and a shared transfer budget.
+
 ## [0.1.3] - 2026-11-22
 
 ### Fixed

@@ -269,6 +269,10 @@ async fn profile_worker(
     } = managed;
     while let Some(operation) = operation_receiver.recv().await {
         let result = match operation {
+            ProfileOperation::ToggleNetwork { id } => session_manager
+                .toggle_network(&id)
+                .map(ProfileOperationSuccess::Network)
+                .map_err(ProfileOperationError::from),
             ProfileOperation::Add { id, source } => match store.add(&id, source).await {
                 Ok(()) => store
                     .list()

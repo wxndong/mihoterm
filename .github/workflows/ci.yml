@@ -22,7 +22,7 @@ jobs:
           components: clippy,rustfmt
       - name: Run local-equivalent checks
         run: ./scripts/ci-local.sh
-      - name: Verify managed DNS with checksum-pinned Mihomo
+      - name: Verify managed networking with checksum-pinned Mihomo
         shell: bash
         run: |
           set -euo pipefail
@@ -41,3 +41,4 @@ jobs:
             --mihomo "$core_dir/mihomo" --root target
           python3 tests/integration/test-managed-hosts-dns.py --binary target/release/mihoterm \
             --mihomo "$core_dir/mihomo" --root target
+          python3 tests/integration/test-peer.py --binary target/release/mihoterm --mihomo "$core_dir/mihomo"

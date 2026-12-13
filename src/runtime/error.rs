@@ -2,6 +2,23 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("invalid network scope. Select supported TCP nodes without a chained dialer")]
+    PeerSettings,
+
+    #[error("use an owner-only state directory with a short SSH-safe path (up to 85 bytes)")]
+    PeerDirectory,
+
+    #[error("the managed profile conflicts with the reserved peer transport")]
+    PeerConflict,
+
+    #[error("server-side TUN and peer transport cannot share a managed session")]
+    PeerTun,
+
+    #[error(
+        "desktop transport unavailable. Enroll a stopped profile with mihoterm network peer --profile <id>"
+    )]
+    PeerUnavailable,
+
     #[error(
         "TUN requires /dev/net/tun and administrator-provisioned CAP_NET_ADMIN and CAP_NET_RAW on the Mihomo core; no settings were changed"
     )]

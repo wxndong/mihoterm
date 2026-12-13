@@ -292,7 +292,7 @@ fn subscription_client(proxy: Option<reqwest::Proxy>) -> Result<Client, ProfileE
         .map_err(|_| ProfileError::DownloadInitialization)
 }
 
-fn validate_id(id: &str) -> Result<(), ProfileError> {
+pub(crate) fn validate_id(id: &str) -> Result<(), ProfileError> {
     let mut characters = id.chars();
     let Some(first) = characters.next() else {
         return Err(ProfileError::InvalidId);

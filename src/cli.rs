@@ -107,6 +107,12 @@ pub enum Command {
         mihomo: Option<PathBuf>,
     },
 
+    /// Choose the server or a paired computer for upstream connections.
+    Network {
+        #[command(subcommand)]
+        command: NetworkCommand,
+    },
+
     /// Inspect or explicitly configure UID-scoped Linux TUN capture.
     Tun {
         #[command(subcommand)]
@@ -306,11 +312,69 @@ pub enum ProfileCommand {
     },
 }
 
+#[derive(Debug, Clone, Subcommand)]
+pub enum NetworkCommand {
+    /// Preview eligible nodes and every policy group that refers to them.
+    Plan {
+        #[arg(long)]
+        profile: String,
+        #[arg(long = "node")]
+        nodes: Vec<String>,
+    },
+    /// Use the server's network, even when a computer is connected.
+    Server,
+    /// Prefer the paired computer. Pass --profile once before initial startup.
+    Peer {
+        /// Enroll a profile while stopped. Defaults to all compatible nodes.
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long = "node", requires = "profile")]
+        nodes: Vec<String>,
+    },
+    /// Remove the saved network lending policy.
+    Disable,
+    /// Write the standalone desktop client to stdout.
+    Client,
+    /// Report the link and current first hop separately.
+    Status,
+    #[command(hide = true)]
+    Directory,
+    #[command(hide = true)]
+    Attach { nonce: String },
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Command, ProfileCommand};
+    use super::{Cli, Command, NetworkCommand, ProfileCommand};
+
+    #[test]
+    fn changing_networks_never_silently_replaces_the_node_scope() {
+        let cli = Cli::try_parse_from(["mihoterm", "network", "peer"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Network {
+                command: NetworkCommand::Peer { profile: None, .. }
+            })
+        ));
+        assert!(Cli::try_parse_from(["mihoterm", "network", "peer", "--node", "Edge"]).is_err());
+        let cli = Cli::try_parse_from([
+            "mihoterm",
+            "network",
+            "peer",
+            "--profile",
+            "demo",
+            "--node",
+            "A",
+            "--node",
+            "B",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Command::Network {
+            command: NetworkCommand::Peer { profile: Some(id), nodes }
+        }) if id == "demo" && nodes == ["A", "B"]));
+    }
 
     #[test]
     fn no_subcommand_selects_guided_managed_mode() {

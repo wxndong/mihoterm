@@ -6,6 +6,7 @@
 - [Keyboard and CLI usage](usage.md) covers managed mode, attach mode, and everyday commands.
 - [Profiles](profiles.md) covers local YAML, subscription URLs, updates, and rollback.
 - [Connections](connections.md) and [probes](probes.md) explain the dashboard and how to interpret health checks.
+- [Desktop network lending](network.md) shows how to change the route to a proxy node over SSH.
 - [TUN](tun.md) explains optional current-user traffic capture on Linux.
 
 ## Running a Persistent Proxy

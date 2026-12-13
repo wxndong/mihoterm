@@ -35,6 +35,7 @@ const MAX_BUNDLED_DATA_BYTES: u64 = 64 * 1024 * 1024;
 const BUNDLED_DATA_FILES: [&str; 3] = ["geoip.metadb", "geoip.dat", "geosite.dat"];
 
 pub(super) struct ManagedRuntime {
+    pub(super) peer: Option<super::peer::Bridge>,
     child: Option<Child>,
     session_id: String,
     restart: Option<RestartContext>,
@@ -59,7 +60,7 @@ struct RestartContext {
 impl ManagedRuntime {
     pub(super) async fn start_with_mode(
         mihomo: &Path,
-        profile: &Path,
+        profile: (&str, &Path),
         runtime_root: &Path,
         mode: OperatingMode,
         endpoint_path: &Path,
@@ -89,7 +90,7 @@ impl ManagedRuntime {
 
     async fn start_in(
         executable: PathBuf,
-        profile: &Path,
+        profile: (&str, &Path),
         runtime_root: PathBuf,
         runtime_dir: PathBuf,
         mode: OperatingMode,
@@ -122,7 +123,8 @@ impl ManagedRuntime {
         let secret = SecretString::from(endpoint.controller_secret.clone());
         let proxy_username = SecretString::from(endpoint.proxy_username.clone());
         let proxy_password = SecretString::from(endpoint.proxy_password.clone());
-        let profile = read_private_profile(profile)?;
+        let (profile_id, path) = profile;
+        let profile = read_private_profile(path)?;
         let configuration = build_managed_config(
             &profile,
             controller_port,
@@ -135,6 +137,12 @@ impl ManagedRuntime {
         let state_root = endpoint_path
             .parent()
             .ok_or(RuntimeError::PersistentState)?;
+        let peer = super::peer::Bridge::prepare(state_root).await?;
+        if let Some(bridge) = &peer {
+            bridge.persist(&runtime_dir)?;
+        }
+        let configuration =
+            super::peer::project(state_root, &runtime_dir, profile_id, configuration)?;
         let configuration = super::tun::TunSettings::load(state_root)?.apply(configuration)?;
         let dns_reservation = super::dns::reserve_new_listener(&configuration, None)?;
         let configuration_path = runtime_dir.join(RUNTIME_CONFIG);
@@ -170,6 +178,7 @@ impl ManagedRuntime {
         )?;
 
         Ok(Self {
+            peer,
             child: Some(child),
             session_id: endpoint.session_id,
             restart: Some(RestartContext {
@@ -946,6 +955,7 @@ mod tests {
                 .expect("unrelated fixture should start"),
         );
         let mut runtime = ManagedRuntime {
+            peer: None,
             session_id: "fixture".into(),
             child: Some(owned),
             restart: None,

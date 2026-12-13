@@ -1,6 +1,7 @@
 mod config;
 mod dns;
 mod error;
+pub mod peer;
 mod process;
 pub mod recovery;
 mod session;

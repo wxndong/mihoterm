@@ -114,6 +114,7 @@ pub enum OperationError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileOperation {
+    ToggleNetwork { id: String },
     Add { id: String, source: ProfileSource },
     ReplaceSource { id: String, source: ProfileSource },
     Update { id: String },
@@ -130,6 +131,7 @@ pub enum ProfileOperationError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileOperationSuccess {
+    Network(crate::runtime::peer::Preference),
     Added {
         id: String,
         profiles: Vec<ProfileSummary>,
@@ -289,6 +291,13 @@ impl App {
     ) -> bool {
         self.operation_in_flight = false;
         match result {
+            Ok(ProfileOperationSuccess::Network(preference)) => {
+                self.status = StatusLine {
+                    kind: StatusKind::Info,
+                    message: preference.description().into(),
+                };
+                return true;
+            }
             Ok(ProfileOperationSuccess::Added { id, profiles }) => {
                 self.replace_profiles(profiles, &id);
                 self.status = StatusLine {
@@ -523,6 +532,15 @@ impl App {
             Input::Character('r') | Input::Character('R') => {
                 self.mark_refreshing();
                 return Action::Refresh;
+            }
+            Input::Character('n' | 'N')
+                if !self.operation_in_flight
+                    && self.snapshot.as_ref().is_some_and(|s| s.upstream.is_some()) =>
+            {
+                if let Some(id) = self.active_profile.clone() {
+                    self.operation_in_flight = true;
+                    return Action::ManageProfile(ProfileOperation::ToggleNetwork { id });
+                }
             }
             Input::Character('m') | Input::Character('M') => self.begin_mode_change(),
             Input::Character('p') | Input::Character('P') => self.cycle_probe(),
@@ -1410,6 +1428,7 @@ mod tests {
     fn snapshot() -> Snapshot {
         Snapshot {
             version: "v1.19.29".into(),
+            upstream: None,
             mode: "rule".into(),
             groups: vec![
                 PolicyGroup {
@@ -1477,6 +1496,31 @@ mod tests {
         );
         app.apply_refresh(Ok(snapshot()));
         app
+    }
+
+    #[test]
+    fn network_toggle_is_opt_in_and_independent_of_rule_mode() {
+        use crate::runtime::peer::{NetworkPath, Preference};
+        let mut app = managed_app();
+        let toggle = || Input::Character('n');
+        assert_eq!(app.handle_input(toggle()), Action::None);
+        let mut state = snapshot();
+        state.upstream = Some(NetworkPath::Fallback);
+        app.apply_refresh(Ok(state));
+        assert_eq!(
+            app.handle_input(toggle()),
+            Action::ManageProfile(ProfileOperation::ToggleNetwork {
+                id: "default".into()
+            })
+        );
+        assert_eq!(app.handle_input(toggle()), Action::None);
+        assert!(
+            app.apply_profile_operation_result(Ok(ProfileOperationSuccess::Network(
+                Preference::Server
+            )))
+        );
+        assert_eq!(app.snapshot.as_ref().unwrap().mode, "rule");
+        assert_eq!(app.active_profile(), Some("default"));
     }
 
     #[test]

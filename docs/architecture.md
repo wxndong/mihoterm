@@ -3,7 +3,8 @@
 ## Product boundary
 
 MihoTerm is a control plane for Mihomo. Mihomo remains responsible for proxy
-protocols, DNS, routing, and packet forwarding.
+protocols, DNS policy, routing rules, and node selection. An optional supervised
+TCP adapter can open the connection to a selected upstream through a desktop.
 
 ```text
 keyboard input ─┐
@@ -78,6 +79,9 @@ and command lines.
 19. Foreground lifecycle commands never block indefinitely behind session or
     desired-state locks; startup retries session contention only within its
     explicit deadline.
+20. Only enrolled managed profiles may receive a [desktop dialer](network.md).
+    Its private listener accepts authenticated connections to enrolled
+    endpoints. Switching the first hop cannot change a selector or replay data.
 
 ## Module boundaries
 
@@ -88,6 +92,8 @@ and command lines.
   update, and rollback.
 - `runtime`: supervised process lifecycle, authenticated session descriptors,
   bounded recovery, proxy environments, and exact-PID stop behavior.
+- `runtime::peer`: profile projection, private SSH lease, first-hop health, and
+  bounded TCP forwarding. The desktop companion lives in `packaging/mihoterm-share`.
 - `state`: atomic owner-only desired profile, mode, selection, and recovery
   cooldown state.
 - `doctor`: bounded same-UID `/proc` inspection for inherited session markers.

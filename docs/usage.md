@@ -12,6 +12,7 @@ the background after you close the dashboard.
 | `←`, `→`, `Tab` | Switch between groups and proxies |
 | `Enter` | Open proxy confirmation. Press `y` to keep existing connections or `r` to reconnect only the selected group |
 | `m` | Choose Rule, Global, or Direct mode and confirm |
+| `n` | On an [enrolled profile](network.md), switch new upstream connections between server and desktop |
 | `d`, `p` | Probe the selected proxy or cycle probe targets |
 | `c` | Open the read-only live connections view |
 | `/` | Search the focused list |

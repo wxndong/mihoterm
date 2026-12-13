@@ -53,6 +53,9 @@ Using a local YAML file? [Import it as a profile](docs/profiles.md#sources).
 See [Keyboard and CLI usage](docs/usage.md) for the full controls, or
 [recovery and upgrades](docs/reconnect-update.md) for long-running sessions.
 
+The development build also supports [borrowing a desktop network](docs/network.md)
+over SSH. Mihomo on the server keeps choosing the proxy node.
+
 ## Development
 
 `src/` holds the Rust application, `tests/` holds Rust and real-Mihomo tests,

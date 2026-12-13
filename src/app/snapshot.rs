@@ -8,6 +8,7 @@ use crate::mihomo::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub version: String,
+    pub upstream: Option<crate::runtime::peer::NetworkPath>,
     pub mode: String,
     pub groups: Vec<PolicyGroup>,
     pub connections: Vec<ConnectionRow>,
@@ -72,11 +73,19 @@ pub struct TrafficRate {
 }
 
 impl Snapshot {
-    fn from_api(version: VersionInfo, config: RuntimeConfig, proxies: ProxiesResponse) -> Self {
+    fn from_api(
+        version: VersionInfo,
+        config: RuntimeConfig,
+        proxies: ProxiesResponse,
+        upstream: Option<crate::runtime::peer::NetworkPath>,
+    ) -> Self {
         let groups = proxies
             .proxies
             .iter()
-            .filter(|(_, proxy)| proxy.is_group())
+            .filter(|(name, proxy)| {
+                proxy.is_group()
+                    && (upstream.is_none() || name.as_str() != crate::runtime::peer::TRANSPORT)
+            })
             .map(|(map_name, group)| {
                 let name = if group.name.is_empty() {
                     map_name.clone()
@@ -116,6 +125,7 @@ impl Snapshot {
             .collect();
 
         Self {
+            upstream,
             version: fallback_text(version.version, "unknown"),
             mode: fallback_text(config.mode.unwrap_or_default(), "unknown"),
             groups,
@@ -137,7 +147,9 @@ pub async fn fetch_snapshot(client: &ApiClient) -> Result<Snapshot, ApiError> {
     let (version, config, proxies) =
         tokio::join!(client.version(), client.configuration(), client.proxies());
 
-    Ok(Snapshot::from_api(version?, config?, proxies?))
+    let proxies = proxies?;
+    let upstream = crate::runtime::peer::selection(client, &proxies);
+    Ok(Snapshot::from_api(version?, config?, proxies, upstream))
 }
 
 /// Folds live connection state into a snapshot fetched by `fetch_snapshot`.

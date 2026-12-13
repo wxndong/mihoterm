@@ -13,7 +13,7 @@ use clap::Parser;
 use futures_util::{StreamExt, stream};
 use mihoterm::{
     app::{App, fetch_snapshot},
-    cli::{Cli, Command, DEFAULT_CONTROLLER, ProfileCommand, TunCommand},
+    cli::{Cli, Command, DEFAULT_CONTROLLER, NetworkCommand, ProfileCommand, TunCommand},
     config::{AppPaths, load_controller_secret, load_probe_targets},
     doctor::stale_clients,
     mihomo::ApiClient,
@@ -104,6 +104,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             manager.supervise(&profile, &profile_path, &mihomo).await?;
             return Ok(());
         }
+        Some(Command::Network {
+            command: NetworkCommand::Client,
+        }) => {
+            print!("{}", include_str!("../packaging/mihoterm-share"));
+            return Ok(());
+        }
         Some(Command::Uninstall { purge }) => return run_uninstaller(purge),
         command => command,
     };
@@ -135,6 +141,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or(RuntimeError::SessionNotRunning)?
                     .api_client(Duration::from_millis(timeout_ms))?
             };
+            if controller.is_none()
+                && group == mihoterm::runtime::peer::TRANSPORT
+                && mihoterm::runtime::peer::selection(&client, &client.proxies().await?).is_some()
+            {
+                return Err("the peer transport is managed automatically".into());
+            }
             let report = if reconnect {
                 client.select_proxy_reconnecting(&group, &proxy).await?
             } else {
@@ -192,6 +204,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             Ok(())
         }
+        Some(Command::Network { command }) => {
+            if controller.is_some() {
+                return Err("network selection requires a managed session".into());
+            }
+            run_network(command, &paths).await
+        }
         Some(Command::Tun { command }) => {
             use mihoterm::runtime::tun::{TunSettings, permissions_available};
             let mut settings = TunSettings::load(paths.state_dir())?;
@@ -217,6 +235,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             settings.enabled = matches!(command, TunCommand::Enable { .. });
+            if settings.enabled
+                && mihoterm::runtime::peer::Settings::load(paths.state_dir())?.is_some()
+            {
+                return Err(RuntimeError::PeerTun.into());
+            }
             settings.validate_permissions(&binary)?;
             settings.core = if settings.enabled {
                 Some(fs::canonicalize(&binary).map_err(|_| RuntimeError::ExecutableNotFound)?)
@@ -319,6 +342,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 session.mixed_port(),
                 session.pid()
             );
+            if let Some(path) = snapshot.upstream {
+                println!("Network | new upstream connections via {path}");
+            }
             Ok(())
         }
         Some(Command::Status) => {
@@ -787,6 +813,55 @@ fn run_uninstaller(purge: bool) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Err(io::Error::other(format!("uninstaller exited with {status}")).into())
     }
+}
+
+async fn run_network(
+    command: NetworkCommand,
+    paths: &AppPaths,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use mihoterm::runtime::peer::{self, Preference, Settings};
+
+    let manager = managed_session_manager(paths)?;
+    let root = paths.state_dir();
+    let enroll = |id: String, nodes: Vec<String>| {
+        let path = ProfileStore::new(paths.profiles_dir())?.profile_path(&id)?;
+        Ok::<_, mihoterm::profile::ProfileError>((Settings::new(id, nodes), path))
+    };
+    match command {
+        NetworkCommand::Plan { profile, nodes } => {
+            let (scope, path) = enroll(profile, nodes)?;
+            println!("{}", peer::preview(&scope, &path)?);
+        }
+        NetworkCommand::Server => {
+            manager.select_network(Preference::Server)?;
+            println!("{}", Preference::Server.description());
+        }
+        NetworkCommand::Peer { profile: None, .. } => {
+            manager.select_network(Preference::Peer)?;
+            println!("{}", Preference::Peer.description());
+        }
+        NetworkCommand::Peer {
+            profile: Some(profile),
+            nodes,
+        } => {
+            let (scope, path) = enroll(profile, nodes)?;
+            let count = manager.configure_peer(Some((&scope, &path)))?;
+            println!(
+                "Enrolled {count} upstream nodes across all groups. Downloads using them also count."
+            );
+        }
+        NetworkCommand::Disable => {
+            manager.configure_peer(None)?;
+            println!("Network lending disabled");
+        }
+        NetworkCommand::Client => unreachable!("export needs no state or running session"),
+        NetworkCommand::Status => {
+            println!("{}", peer::report(root, manager.active()?.as_ref()).await?)
+        }
+        NetworkCommand::Directory => println!("{}", peer::socket_dir(root)?.display()),
+        NetworkCommand::Attach { nonce } => peer::attach(root, &nonce).await?,
+    }
+    Ok(())
 }
 
 async fn run_profile(

@@ -84,6 +84,10 @@ impl ApiClient {
         self
     }
 
+    pub(crate) fn managed_runtime(&self) -> Option<&std::path::Path> {
+        self.node_probes.as_ref()?.configuration.parent()
+    }
+
     #[must_use]
     pub fn controller_url(&self) -> &Url {
         &self.base_url
@@ -99,6 +103,44 @@ impl ApiClient {
 
     pub async fn proxies(&self) -> Result<ProxiesResponse, ApiError> {
         self.get_json("get proxies", "proxies").await
+    }
+
+    /// Resolve an upstream hostname on the server. Never send DNS or a
+    /// subscription hostname to the lending desktop.
+    pub(crate) async fn peer_addresses(
+        &self,
+        name: &str,
+        family: &str,
+    ) -> Result<Vec<std::net::IpAddr>, ApiError> {
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(default, rename = "Answer")]
+            answers: Vec<Answer>,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            data: String,
+        }
+        let op = "resolve peer upstream";
+        let mut endpoint = self.endpoint_segments(op, &["dns", "query"])?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair("name", name)
+            .append_pair("type", family);
+        let reply: Reply = self
+            .send_json(op, self.authorize(self.http.get(endpoint)))
+            .await?;
+        Ok(reply
+            .answers
+            .iter()
+            .filter_map(|a| a.data.parse::<std::net::IpAddr>().ok())
+            .filter(|ip| {
+                matches!(
+                    (family, ip),
+                    ("A", std::net::IpAddr::V4(_)) | ("AAAA", std::net::IpAddr::V6(_))
+                )
+            })
+            .collect())
     }
 
     pub async fn connections(&self) -> Result<ConnectionsResponse, ApiError> {

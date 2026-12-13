@@ -5,6 +5,7 @@
 - Linux
 - Rust 1.89 or newer
 - Git
+- Python 3.8 or newer for the desktop companion tests
 - A live Mihomo instance only for opt-in integration tests
 
 ## Local validation
@@ -79,6 +80,20 @@ profile-authored fallback without enumerating arbitrary leaf proxies. Run
 Hold the session and desired-state locks from separate descriptors and verify
 that foreground inspection returns a busy error without waiting, then releases
 normally after each holder exits.
+
+The desktop companion tests use only the Python standard library. The real-core
+network lending gate also runs in CI against the pinned Mihomo version.
+
+```console
+$ python3 -B tests/test-share.py
+$ python3 -B tests/integration/test-peer.py --binary target/release/mihoterm \
+    --mihomo /path/to/bundled/mihomo
+```
+
+The integration test uses a private Unix socket in place of an SSH reverse
+forward. Loopback fixtures label the path for each new connection and hold open
+streams across preference changes, link failures, and profile reloads. No SSH
+account, public DNS, desktop proxy, or subscription is needed.
 
 ## Configuration locations
 

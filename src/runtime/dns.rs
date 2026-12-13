@@ -262,6 +262,16 @@ fn is_self(value: &Value, listener: &Endpoint) -> bool {
         }
 }
 
+/// Only a pure loopback reference uses the same resolver pipeline as
+/// the local DNS service. Mixed or independent upstreams need a native dial.
+pub(super) fn node_dns_is_local(dns: &Value) -> bool {
+    let Some(listener) = dns["listen"].as_str().and_then(endpoint) else {
+        return false;
+    };
+    let servers = values(dns.get("proxy-server-nameserver"));
+    !servers.is_empty() && servers.iter().all(|s| is_self(s, &listener))
+}
+
 fn contains_self(value: Option<&Value>, listener: &Endpoint) -> bool {
     match value {
         Some(Value::Mapping(mapping)) => mapping.values().any(|v| contains_self(Some(v), listener)),

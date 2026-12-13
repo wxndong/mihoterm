@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Lend a physical network to a trusted Linux MihoTerm account over SSH."""
+
+import argparse
+import asyncio
+import contextlib
+import copy
+import ipaddress
+import os
+import random
+import re
+import secrets
+import shlex
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+SSH = [
+    "ssh",
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "PermitLocalCommand=no",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "ExitOnForwardFailure=yes",
+]
+
+ERRORS = (
+    OSError,
+    asyncio.TimeoutError,
+    asyncio.IncompleteReadError,
+    subprocess.SubprocessError,
+    ValueError,
+)
+
+
+def log(message):
+    print(time.strftime("%H:%M:%S"), message, file=sys.stderr, flush=True)
+
+
+def physical_interface(host, requested):
+    """Avoid a second paid SSH hop. Check again after each reconnection."""
+    config = subprocess.check_output(["ssh", "-G", "-T", host], timeout=10, text=True)
+    opts = dict(
+        line.split(None, 1) for line in config.splitlines() if len(line.split(None, 1)) == 2
+    )
+    if any(opts.get(k, "none") != "none" for k in ("proxyjump", "proxycommand")):
+        raise ValueError("use a direct SSH host without a jump or proxy command")
+    if not opts.get("hostname"):
+        raise ValueError("unable to determine the SSH hostname")
+    if any(k in opts for k in ("localforward", "remoteforward", "dynamicforward")):
+        raise ValueError("use an SSH alias without other port forwards")
+    addresses = socket.getaddrinfo(opts["hostname"], None, type=socket.SOCK_STREAM)
+    devices = set()
+    for address in {row[4][0] for row in addresses}:
+        if sys.platform == "darwin":
+            cmd = ["/sbin/route", "-n", "get", "-inet6" if ":" in address else "-inet", address]
+            pattern = r"interface:\s+(\S+)"
+        elif sys.platform.startswith("linux"):
+            cmd, pattern = ["ip", "route", "get", address], r"\bdev\s+(\S+)"
+        else:
+            raise ValueError("network lending supports macOS and Linux")
+        route = subprocess.check_output(cmd, text=True, timeout=5)
+        match = re.search(pattern, route)
+        if not match:
+            raise ValueError("unable to verify the SSH route")
+        devices.add(match.group(1))
+    if not devices or any(not re.fullmatch(r"(en|eth|wl)[a-zA-Z0-9_.-]+", d) for d in devices):
+        raise ValueError("the SSH route must use a physical Ethernet or Wi-Fi interface")
+    if not requested and len(devices) != 1:
+        raise ValueError("choose the physical egress with --interface")
+    name = requested or next(iter(devices))
+    if not re.fullmatch(r"(en|eth|wl)[a-zA-Z0-9_.-]+", name):
+        raise ValueError("choose a physical Ethernet or Wi-Fi interface")
+    socket.if_nametoindex(name)
+    return name
+
+
+async def physical_connect(address, port, interface):
+    # Numeric public addresses only. No environment proxy or desktop DNS.
+    family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setblocking(False)
+        if sys.platform == "darwin":
+            level, option = (
+                (socket.IPPROTO_IP, 25) if family == socket.AF_INET else (socket.IPPROTO_IPV6, 125)
+            )  # IP_BOUND_IF / IPV6_BOUND_IF
+            sock.setsockopt(level, option, socket.if_nametoindex(interface))
+        elif sys.platform.startswith("linux"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
+        else:
+            raise ValueError("unsupported interface binding")
+        await asyncio.get_running_loop().sock_connect(sock, (str(address), port))
+        return await asyncio.open_connection(sock=sock)
+    except BaseException:
+        sock.close()
+        raise
+
+
+class Budget:
+    """One hard limit across servers, reconnections and both directions."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.used = self.connections = 0
+        self.exhausted = asyncio.Event()
+
+    async def pump(self, reader, writer):
+        while self.used < self.limit:
+            block = await reader.read(32768)
+            if not block:
+                if writer.can_write_eof():
+                    writer.write_eof()
+                return
+            # Both directions of every stream share this single event loop.
+            # Reserve bytes before yielding, even if simultaneous reads wake up.
+            if self.exhausted.is_set():
+                return
+            block = block[: self.limit - self.used]
+            self.used += len(block)
+            if self.used >= self.limit:
+                self.exhausted.set()
+                log("Budget exhausted. Returning new connections to the server network.")
+            writer.write(block)
+            await writer.drain()
+
+
+class Desktop:
+    def __init__(self, budget):
+        self.interface = None
+        self.clients = 0
+        self.budget = budget
+
+    async def tunnel(self, reader, writer, upstream, out):
+        cap = asyncio.create_task(self.budget.exhausted.wait())
+        pending = {
+            cap,
+            asyncio.create_task(self.budget.pump(reader, out)),
+            asyncio.create_task(self.budget.pump(upstream, writer)),
+        }
+        try:
+            done, waiting = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if waiting - {cap} and not self.budget.exhausted.is_set():
+                # A TCP half-close can still have one outstanding response.
+                done, _ = await asyncio.wait(
+                    waiting, timeout=15, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    task.result()
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def open(self, reader, writer):
+        # Private Unix socket forwarded by OpenSSH. RFC 1928 CONNECT only.
+        if await reader.readexactly(3) != bytes([5, 1, 0]):
+            return None
+        writer.write(bytes([5, 0]))
+        await writer.drain()
+        # The supervisor closes the connection here for an idle heartbeat.
+        header = await reader.readexactly(4)
+        if header[:3] != bytes([5, 1, 0]) or header[3] not in (1, 4):
+            raise ValueError("expected numeric TCP CONNECT")
+        addr = ipaddress.ip_address(await reader.readexactly(4 if header[3] == 1 else 16))
+        port = struct.unpack("!H", await reader.readexactly(2))[0]
+        if (
+            not addr.is_global
+            or addr.is_multicast
+            or addr.is_reserved
+            or not port
+            or getattr(addr, "ipv4_mapped", None) is not None
+        ):
+            raise ValueError("public endpoints only")
+        return await physical_connect(addr, port, self.interface)
+
+    async def handle(self, reader, writer):
+        self.clients += 1
+        out = None
+        try:
+            if self.clients > 128 or self.budget.exhausted.is_set():
+                return
+            pair = await asyncio.wait_for(self.open(reader, writer), 1.8)
+            if pair is None:
+                return
+            upstream, out = pair
+            self.budget.connections += 1
+            writer.write(bytes([5, 0, 0, 1]) + bytes(6))
+            await writer.drain()
+            await self.tunnel(reader, writer, upstream, out)
+        except asyncio.IncompleteReadError:
+            pass
+        except ERRORS:
+            if out is None:
+                with contextlib.suppress(OSError):
+                    writer.write(bytes([5, 2, 0, 1]) + bytes(6))
+        finally:
+            if out is not None:
+                out.close()
+            writer.close()
+            self.clients -= 1
+
+
+async def close_process(proc):
+    if proc.stdin:
+        proc.stdin.close()
+    try:
+        await asyncio.wait_for(proc.wait(), 2)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+
+
+async def session(args, desktop, local):
+    loop = asyncio.get_running_loop()
+    desktop.interface = await loop.run_in_executor(
+        None, physical_interface, args.server, args.interface
+    )
+    remote = "env TOKIO_WORKER_THREADS=2 " + shlex.quote(args.remote_bin) + " network "
+    proc = await asyncio.create_subprocess_exec(
+        *SSH,
+        args.server,
+        remote + "directory",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, _ = await asyncio.wait_for(proc.communicate(), 20)
+    finally:
+        await close_process(proc)
+    directory = output.decode().strip()
+    if proc.returncode or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", directory):
+        raise ValueError("check SSH, the remote MihoTerm path and network enrollment")
+    nonce = secrets.token_hex(8)
+    path = f"{directory}/{nonce}.sock"
+    if len(path) > 107:
+        raise ValueError("remote socket path too long")
+    proc = await asyncio.create_subprocess_exec(
+        *SSH,
+        "-R",
+        f"{path}:{local}",
+        args.server,
+        remote + "attach " + nonce,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        if await asyncio.wait_for(proc.stdout.readline(), 20) != b"READY\n":
+            raise ValueError("check the SSH socket permission or an existing lease")
+        log(
+            f"[{args.server}] Connected via {desktop.interface}. Server retains control of nodes and rules."
+        )
+        then = time.time()
+        while True:
+            if not 0 <= time.time() - then < 20:
+                raise OSError("resuming after a time gap")
+            then = time.time()
+            proc.stdin.write(b"\x01")
+            await proc.stdin.drain()
+            if await asyncio.wait_for(proc.stdout.readexactly(1), 6) != b"\x01":
+                raise OSError("heartbeat failed")
+            await asyncio.sleep(6)
+    finally:
+        await close_process(proc)
+
+
+async def supervise(args, desktop, local):
+    delay = 1
+    while not desktop.budget.exhausted.is_set():
+        start = time.monotonic()
+        try:
+            await session(args, desktop, local)
+        except ERRORS as exc:
+            if args.once:
+                raise
+            if time.monotonic() - start > 45:
+                delay = 1
+            log(f"[{args.server}] Offline ({exc or 'timeout'}). Retrying in about {delay}s.")
+            await asyncio.sleep(delay * random.uniform(0.8, 1.2))
+            delay = min(30, delay * 2)
+
+
+async def serve(args, budget, host):
+    options = copy.copy(args)
+    options.server = host
+    desktop = Desktop(budget)
+    with tempfile.TemporaryDirectory(prefix="mt-", dir="/tmp") as tmp:
+        path = os.path.join(tmp, "link")
+        server = await asyncio.start_unix_server(desktop.handle, path=path, limit=65536)
+        async with server:
+            await supervise(options, desktop, path)
+
+
+async def run(args):
+    budget = Budget(args.limit_mib * 1024 * 1024)
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    tasks = {asyncio.create_task(serve(args, budget, host)) for host in args.hosts}
+    tasks.update([asyncio.create_task(stop.wait()), asyncio.create_task(budget.exhausted.wait())])
+    log(f"Sharing with {len(args.hosts)} server(s), {args.limit_mib} MiB combined. Ctrl-C to stop.")
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        log(f"Closed. {budget.connections} connections, {budget.used} forwarded bytes.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("hosts", nargs="+", help="trusted SSH account or host alias")
+    p.add_argument("--remote-bin", default="mihoterm", help="remote command or absolute path")
+    p.add_argument("--interface", help="physical egress interface, defaults to the SSH interface")
+    p.add_argument(
+        "--limit-mib", type=int, default=128, help="combined budget in MiB across reconnects"
+    )
+    p.add_argument(
+        "--once", action="store_true", help="exit instead of retrying an interrupted link"
+    )
+    args = p.parse_args()
+    if len(args.hosts) != len(set(args.hosts)):
+        p.error("duplicate SSH host")
+    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", host) for host in args.hosts):
+        p.error("use a known SSH host alias or user@host")
+    if not re.fullmatch(r"[a-zA-Z0-9_./-]+", args.remote_bin) or not 1 <= args.limit_mib <= 1048576:
+        p.error("invalid remote path or budget")
+    try:
+        asyncio.run(run(args))
+    except ERRORS as exc:
+        sys.exit(f"share: {exc or 'timeout'}")
+
+
+if __name__ == "__main__":
+    main()

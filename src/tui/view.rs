@@ -8,6 +8,7 @@ use ratatui::{
 
 use crate::app::{App, Focus, InputMode, Page, StatusKind};
 use crate::mihomo::OperatingMode;
+use crate::runtime::peer::NetworkPath;
 
 const MIN_WIDTH: u16 = 52;
 const MIN_HEIGHT: u16 = 10;
@@ -69,6 +70,13 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         |snapshot| {
             let mode = OperatingMode::from_api(&snapshot.mode)
                 .map_or_else(|| snapshot.mode.clone(), |mode| mode.label().to_owned());
+            let mode = match snapshot.upstream {
+                Some(NetworkPath::Desktop) => format!("{mode}  [n] 借用电脑网络"),
+                Some(NetworkPath::Server) => format!("{mode}  [n] 服务器网络"),
+                Some(NetworkPath::Fallback) => format!("{mode}  [n] 借网 · 已回退服务器"),
+                Some(NetworkPath::Starting) => format!("{mode}  [n] 检查网络"),
+                None => mode,
+            };
             (snapshot.version.as_str(), mode)
         },
     );
@@ -548,6 +556,7 @@ mod tests {
         let mut app = App::new("http://127.0.0.1:9090".into());
         app.apply_refresh(Ok(Snapshot {
             version: "v1.19.29".into(),
+            upstream: None,
             mode: "rule".into(),
             groups: vec![PolicyGroup {
                 name: "Auto".into(),
@@ -627,6 +636,7 @@ mod tests {
         let mut app = App::new("http://127.0.0.1:9090".into());
         app.apply_refresh(Ok(Snapshot {
             version: "v1.19.29".into(),
+            upstream: None,
             mode: "global".into(),
             groups: vec![PolicyGroup {
                 name: "GLOBAL".into(),
