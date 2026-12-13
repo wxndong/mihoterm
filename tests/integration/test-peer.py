@@ -124,7 +124,7 @@ def check_access(runtime_dir, outside_port):
     return address
 
 
-def test_peer(base, binary, core):
+def test_peer(base, binary, core, legacy):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -269,9 +269,23 @@ def test_peer(base, binary, core):
         run("network", "attach", "../not-a-socket", ok=False)
         assert Path(run("network", "directory").strip()) == state.resolve()
         run("network", "disable")
-        run("start", "demo", "--mihomo", str(core))
+        start = ["start", "demo", "--mihomo", str(core)]
+        if legacy:
+            subprocess.run([str(legacy), *cli[1:], *start], env=env, check=True, timeout=30)
+        else:
+            run(*start)
         stack.callback(run, "stop")
         rec = record()
+
+        def start_watcher():
+            watcher = stack.enter_context(subprocess.Popen(cli + ["network", "watch"], env=env))
+            stack.callback(lambda: watcher.terminate() if watcher.poll() is None else None)
+            return watcher
+
+        if legacy:
+            watcher = start_watcher()
+        else:
+            run("network", "watch", ok=False)
         run("select", "--group", "GLOBAL", "--proxy", "Work")
         api("/configs", {"mode": "rule"})
         inspect = json.loads(run("network", "inspect"))
@@ -287,6 +301,22 @@ def test_peer(base, binary, core):
             ping(existing, b"server")
             run(*pair, "--node", "One")
             ping(existing, b"server")
+        if legacy:
+            run("network", "watch", ok=False)
+            check(b"server")
+            watcher.terminate()
+            assert watcher.wait(4) == 0
+            watcher = start_watcher()
+            endpoint = Path(rec["runtime_dir"]) / "peer-endpoint.json"
+            port = json.loads(endpoint.read_text())[0]
+
+            def accepting():
+                with socket.socket() as sock:
+                    return sock.connect_ex(("127.0.0.1", port)) == 0
+
+            wait_for(accepting)
+            check(b"server")
+            print("ok - upgrade watcher recovered the legacy session's adapter")
         assert record() == rec and api("/configs")["mode"] == "rule"
         assert api("/proxies")["proxies"]["GLOBAL"]["now"] == "Work"
         run(*pair, "--node", "Two", ok=False)
@@ -422,7 +452,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--mihomo", type=Path, required=True)
+    parser.add_argument("--legacy-binary", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="mt-peer-", dir="/tmp") as root:
-        test_peer(Path(root), args.binary.resolve(), args.mihomo.resolve())
+        test_peer(Path(root), args.binary.resolve(), args.mihomo.resolve(), args.legacy_binary)

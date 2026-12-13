@@ -857,6 +857,7 @@ async fn run_network(
             let (scope, path) = enroll(profile, nodes)?;
             println!("{}", peer::preview(&scope, &path)?);
         }
+        NetworkCommand::Watch => manager.watch_network().await?,
         NetworkCommand::Inspect => {
             let store = ProfileStore::new(paths.profiles_dir())?;
             let session = manager.active()?.ok_or(RuntimeError::SessionNotRunning)?;

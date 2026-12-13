@@ -81,14 +81,20 @@ pub(super) fn project(
     let Some(settings) = Settings::load(state)?.filter(|s| s.profile == profile) else {
         return Ok(bytes);
     };
+    load_endpoint(runtime)?.apply(&settings, bytes)
+}
+
+fn load_endpoint(runtime: &Path) -> Result<Endpoint, Error> {
     let encoded = read_private_profile(&runtime.join(KEY_FILE))?;
     let (port, password): (u16, String) =
         serde_json::from_slice(&encoded).map_err(|_| Error::PeerSettings)?;
-    Endpoint {
+    if port == 0 || password.is_empty() {
+        return Err(Error::PeerSettings);
+    }
+    Ok(Endpoint {
         port,
         password: SecretString::from(password),
-    }
-    .apply(&settings, bytes)
+    })
 }
 
 fn check_capture(state: &Path) -> Result<(), Error> {

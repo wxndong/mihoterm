@@ -219,6 +219,8 @@ impl SessionManager {
         let bridge = runtime.peer.take();
         let api = runtime.api_client(Duration::from_secs(2))?;
         let dir = runtime.runtime_directory().to_path_buf();
+        // Only one transport owner per session, including during live upgrades.
+        let _transport = try_acquire_lock(&dir)?;
         write_record(&self.root, &record)?;
         drop(lock);
 
@@ -769,6 +771,26 @@ impl SessionManager {
             HealthStatus::ControllerUnavailable => RecoveryOutcome::Degraded,
         };
         Ok((session, outcome))
+    }
+
+    /// Lend the current session a transport without replacing its supervisor.
+    /// Drop the listener when that owner exits, even if another session starts.
+    pub async fn watch_network(&self) -> Result<(), RuntimeError> {
+        use super::peer::Bridge;
+        let session = self.active()?.ok_or(RuntimeError::SessionNotRunning)?;
+        let dir = &session.record.runtime_dir;
+        let _transport = try_acquire_lock(dir)?;
+        let bridge = Bridge::resume(&self.state_root, dir).await?;
+        let api = session.api_client(Duration::from_secs(2))?;
+        let owner_exited = async {
+            while session_owner_matches(&session.record) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            () = owner_exited => Ok(()),
+            () = Bridge::supervise(bridge, &self.state_root, api, dir.clone()) => Err(RuntimeError::PeerUnavailable),
+        }
     }
 
     /// Enroll only the named leaves that the desktop reviewed. Hold the same

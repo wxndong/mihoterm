@@ -35,24 +35,47 @@ impl Bridge {
         if Settings::load(state)?.is_none() {
             return Ok(None);
         }
+        Self::bind(state, None).await.map(Some)
+    }
+
+    // A restarted upgrade watcher must reuse the exact address and credentials
+    // held by the running core. Never silently move it to a different port.
+    pub async fn resume(state: &Path, runtime: &Path) -> Result<Option<Self>, Error> {
+        if !runtime
+            .join(KEY_FILE)
+            .try_exists()
+            .map_err(|_| Error::PeerSettings)?
+        {
+            return Ok(None);
+        }
+        Self::bind(state, Some(super::load_endpoint(runtime)?))
+            .await
+            .map(Some)
+    }
+
+    async fn bind(state: &Path, existing: Option<Endpoint>) -> Result<Self, Error> {
         check_capture(state)?;
-        let listener = TcpListener::bind(("127.0.0.1", 0))
+        let requested = existing.as_ref().map_or(0, |endpoint| endpoint.port);
+        let listener = TcpListener::bind(("127.0.0.1", requested))
             .await
             .map_err(|_| Error::PortReservation)?;
         let port = listener
             .local_addr()
             .map_err(|_| Error::PortReservation)?
             .port();
-        let endpoint = Arc::new(Endpoint {
-            port,
-            password: SecretString::from(random_hex::<32>()?),
-        });
-        Ok(Some(Self {
+        let endpoint = match existing {
+            Some(endpoint) => endpoint,
+            None => Endpoint {
+                port,
+                password: SecretString::from(random_hex::<32>()?),
+            },
+        };
+        Ok(Self {
             listener,
-            endpoint,
+            endpoint: Arc::new(endpoint),
             root: state.to_owned(),
             socket: state.join("peer.sock"),
-        }))
+        })
     }
 
     pub fn persist(&self, dir: &Path) -> Result<(), Error> {
@@ -62,8 +85,7 @@ impl Bridge {
         replace_private(&dir.join(KEY_FILE), &body)
     }
 
-    // A disabled session has no adapter, credentials or listening port. Only
-    // the owner of the managed core may create and retain the live endpoint.
+    // The transport owner waits for enrollment before opening a listener.
     pub async fn supervise(
         initial: Option<Self>,
         root: &Path,

@@ -335,6 +335,8 @@ pub enum NetworkCommand {
     Disable,
     /// Write the standalone desktop client to stdout.
     Client,
+    /// Provide desktop sharing for a live pre-0.2 supervisor until it exits.
+    Watch,
     /// Report the link and current first hop separately.
     Status,
     /// Print the active profile's eligible node names and current groups as JSON.
