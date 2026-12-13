@@ -202,7 +202,7 @@ pub fn preview(settings: &Settings, profile: &Path) -> Result<String, Error> {
         ));
     }
     lines.push(
-        "Static leaves only. Downloads using these nodes also count. No changes made.".to_owned(),
+        "Only static nodes are eligible. Downloads using them also use the desktop. No changes made.".to_owned(),
     );
     Ok(lines.join("\n"))
 }

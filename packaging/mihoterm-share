@@ -19,6 +19,9 @@ import sys
 import tempfile
 import time
 
+MIB = 1024 * 1024
+MAX_CLIENTS = 128  # Matches the managed server's concurrent connection limit.
+
 SSH = [
     "ssh",
     "-T",
@@ -119,62 +122,73 @@ async def physical_connect(address, port, interface):
         raise
 
 
-class Budget:
-    """One hard limit across servers, reconnections and both directions."""
+class TransferLimit:
+    """An explicitly requested ceiling shared by this invocation's hosts."""
 
     def __init__(self, limit):
-        self.limit = limit
-        self.used = self.connections = 0
+        self.remaining = limit
         self.exhausted = asyncio.Event()
 
-    async def pump(self, reader, writer):
-        while self.used < self.limit:
+    def reserve(self, block):
+        # Called on one event loop. Reserve bytes before yielding to another
+        # connection, including when several reads finish simultaneously.
+        if self.remaining == 0:
+            return b""
+        block = block[: self.remaining]
+        self.remaining -= len(block)
+        if self.remaining == 0:
+            self.exhausted.set()
+            log("Explicit transfer limit reached. Closing all shared links.")
+        return block
+
+
+class Desktop:
+    """Keep each server's counters across SSH reconnects and path changes."""
+
+    def __init__(self, limit=None):
+        self.interface = None
+        self.clients = 0
+        self.connections = 0
+        self.uploaded = 0
+        self.downloaded = 0
+        self.limit = limit
+
+    async def pump(self, reader, writer, *, upload):
+        while True:
             block = await reader.read(32768)
             if not block:
                 if writer.can_write_eof():
                     writer.write_eof()
                 return
-            # Both directions of every stream share this single event loop.
-            # Reserve bytes before yielding, even if simultaneous reads wake up.
-            if self.exhausted.is_set():
-                return
-            block = block[: self.limit - self.used]
-            self.used += len(block)
-            if self.used >= self.limit:
-                self.exhausted.set()
-                log("Budget exhausted. Returning new connections to the server network.")
+            if self.limit is not None:
+                block = self.limit.reserve(block)
+                if not block:
+                    return
             writer.write(block)
+            if upload:
+                self.uploaded += len(block)
+            else:
+                self.downloaded += len(block)
             await writer.drain()
 
-
-class Desktop:
-    def __init__(self, budget):
-        self.interface = None
-        self.clients = 0
-        self.budget = budget
-
     async def tunnel(self, reader, writer, upstream, out):
-        cap = asyncio.create_task(self.budget.exhausted.wait())
-        pending = {
-            cap,
-            asyncio.create_task(self.budget.pump(reader, out)),
-            asyncio.create_task(self.budget.pump(upstream, writer)),
+        transfers = {
+            asyncio.create_task(self.pump(reader, out, upload=True)),
+            asyncio.create_task(self.pump(upstream, writer, upload=False)),
         }
         try:
-            done, waiting = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            done, waiting = await asyncio.wait(transfers, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-            if waiting - {cap} and not self.budget.exhausted.is_set():
+            if waiting:
                 # A TCP half-close can still have one outstanding response.
-                done, _ = await asyncio.wait(
-                    waiting, timeout=15, return_when=asyncio.FIRST_COMPLETED
-                )
+                done, _ = await asyncio.wait(waiting, timeout=15)
                 for task in done:
                     task.result()
         finally:
-            for task in pending:
+            for task in transfers:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.gather(*transfers, return_exceptions=True)
 
     async def open(self, reader, writer):
         # Private Unix socket forwarded by OpenSSH. RFC 1928 CONNECT only.
@@ -202,13 +216,13 @@ class Desktop:
         self.clients += 1
         out = None
         try:
-            if self.clients > 128 or self.budget.exhausted.is_set():
+            if self.clients > MAX_CLIENTS or (self.limit and self.limit.exhausted.is_set()):
                 return
             pair = await asyncio.wait_for(self.open(reader, writer), 1.8)
             if pair is None:
                 return
             upstream, out = pair
-            self.budget.connections += 1
+            self.connections += 1
             writer.write(bytes([5, 0, 0, 1]) + bytes(6))
             await writer.drain()
             await self.tunnel(reader, writer, upstream, out)
@@ -291,7 +305,7 @@ async def session(args, desktop, local):
 
 async def supervise(args, desktop, local):
     delay = 1
-    while not desktop.budget.exhausted.is_set():
+    while True:
         start = time.monotonic()
         try:
             await session(args, desktop, local)
@@ -305,10 +319,9 @@ async def supervise(args, desktop, local):
             delay = min(30, delay * 2)
 
 
-async def serve(args, budget, host):
+async def serve(args, desktop, host):
     options = copy.copy(args)
     options.server = host
-    desktop = Desktop(budget)
     with tempfile.TemporaryDirectory(prefix="mt-", dir="/tmp") as tmp:
         path = os.path.join(tmp, "link")
         server = await asyncio.start_unix_server(desktop.handle, path=path, limit=65536)
@@ -317,14 +330,18 @@ async def serve(args, budget, host):
 
 
 async def run(args):
-    budget = Budget(args.limit_mib * 1024 * 1024)
+    limit = TransferLimit(args.limit_mib * MIB) if args.limit_mib is not None else None
+    desktops = {host: Desktop(limit) for host in args.hosts}
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    tasks = {asyncio.create_task(serve(args, budget, host)) for host in args.hosts}
-    tasks.update([asyncio.create_task(stop.wait()), asyncio.create_task(budget.exhausted.wait())])
-    log(f"Sharing with {len(args.hosts)} server(s), {args.limit_mib} MiB combined. Ctrl-C to stop.")
+    tasks = {asyncio.create_task(serve(args, site, host)) for host, site in desktops.items()}
+    tasks.add(asyncio.create_task(stop.wait()))
+    if limit is not None:
+        tasks.add(asyncio.create_task(limit.exhausted.wait()))
+        log(f"Hard limit: {args.limit_mib} MiB combined. Reaching it closes all shared links.")
+    log(f"Sharing with {len(desktops)} server(s). Ctrl-C to stop and display usage.")
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -333,27 +350,41 @@ async def run(args):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        log(f"Closed. {budget.connections} connections, {budget.used} forwarded bytes.")
+        for host, site in desktops.items():
+            log(
+                f"[{host}] {site.connections} connections, "
+                f"{site.uploaded} bytes up, {site.downloaded} bytes down."
+            )
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("hosts", nargs="+", help="trusted SSH account or host alias")
     p.add_argument("--remote-bin", default="mihoterm", help="remote command or absolute path")
     p.add_argument("--interface", help="physical egress interface, defaults to the SSH interface")
     p.add_argument(
-        "--limit-mib", type=int, default=128, help="combined budget in MiB across reconnects"
+        "--limit-mib",
+        type=int,
+        help="optional hard cap in MiB across hosts and reconnects (default: unlimited). "
+        "Closes all shared links when reached",
     )
     p.add_argument(
         "--once", action="store_true", help="exit instead of retrying an interrupted link"
     )
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if len(args.hosts) != len(set(args.hosts)):
         p.error("duplicate SSH host")
     if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", host) for host in args.hosts):
         p.error("use a known SSH host alias or user@host")
-    if not re.fullmatch(r"[a-zA-Z0-9_./-]+", args.remote_bin) or not 1 <= args.limit_mib <= 1048576:
-        p.error("invalid remote path or budget")
+    if not re.fullmatch(r"[a-zA-Z0-9_./-]+", args.remote_bin):
+        p.error("invalid remote path")
+    if args.limit_mib is not None and args.limit_mib <= 0:
+        p.error("--limit-mib must be positive. Omit it for unlimited forwarding")
+    return args
+
+
+def main():
+    args = parse_args()
     try:
         asyncio.run(run(args))
     except ERRORS as exc:

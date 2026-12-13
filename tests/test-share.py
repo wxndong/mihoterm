@@ -37,33 +37,103 @@ def data(block):
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
-    async def test_budget_shared_by_both_directions_and_several_hosts(self):
-        budget = share.Budget(128)
-        one, two = share.Desktop(budget), share.Desktop(budget)
+    async def test_default_run_has_independent_unlimited_counters(self):
+        args = share.parse_args(["compute", "gpu02"])
+        self.assertIsNone(args.limit_mib)
+        sites = {}
+        both = asyncio.Event()
+
+        async def record_host(options, site, host):
+            sites[host] = site
+            if len(sites) == len(options.hosts):
+                both.set()
+            await both.wait()
+
+        with patch.object(share, "serve", record_host), patch.object(share, "log"):
+            await asyncio.wait_for(share.run(args), 2)
+        for site in sites.values():
+            self.assertIsNone(site.limit)
+        first, second = sites["compute"], sites["gpu02"]
+        out, inbound = Output(), Output()
+        await first.tunnel(data(b"request"), inbound, data(b"response"), out)
+        self.assertEqual((out.body, inbound.body), (b"request", b"response"))
+        self.assertEqual((first.uploaded, first.downloaded), (7, 8))
+        self.assertEqual((second.uploaded, second.downloaded), (0, 0))
+
+    async def test_unlimited_transfer_continues_across_previous_cutoff(self):
+        # Stream fixed-size blocks to a counting sink, without large allocations.
+        class Source:
+            remaining = 129 * share.MIB
+            chunk = bytes(32768)
+
+            async def read(self, size):
+                if not self.remaining:
+                    return b""
+                block = self.chunk[: min(size, self.remaining)]
+                self.remaining -= len(block)
+                return block
+
+        class Sink(Output):
+            total = 0
+
+            def write(self, block):
+                self.total += len(block)
+
+            async def drain(self):
+                pass
+
+        site, inbound, out = share.Desktop(), Sink(), Output()
+        await site.tunnel(data(b"request"), inbound, Source(), out)
+        self.assertEqual(inbound.total, 129 * share.MIB)
+        self.assertEqual(site.downloaded, inbound.total)
+        await site.pump(data(b"again"), out, upload=True)
+        self.assertEqual(out.body, b"requestagain")
+
+    async def test_explicit_limit_preserves_combined_ceiling_across_reconnects(self):
+        limit = share.TransferLimit(100)
+        one, two = share.Desktop(limit), share.Desktop(limit)
         a, b, c = Output(), Output(), Output()
         with patch.object(share, "log") as log:
             await asyncio.gather(
-                one.budget.pump(data(b"a" * 84), a), two.budget.pump(data(b"b" * 91), b)
+                one.pump(data(b"a" * 84), a, upload=True),
+                two.pump(data(b"b" * 91), b, upload=False),
             )
-            await share.Desktop(budget).budget.pump(data(b"more"), c)
-        self.assertEqual(budget.used, 128)
-        self.assertEqual(len(a.body) + len(b.body), 128)
+            await one.pump(data(b"more"), c, upload=False)
+        self.assertEqual(one.uploaded + two.downloaded, 100)
+        self.assertEqual(len(a.body) + len(b.body), 100)
         self.assertEqual(len(c.body), 0)
-        self.assertTrue(budget.exhausted.is_set())
+        self.assertTrue(limit.exhausted.is_set())
         log.assert_called_once()
 
+    async def test_explicit_cap_stops_sharing_only_when_reached(self):
+        args = share.parse_args(["compute", "--limit-mib", "1"])
+
+        async def reach_limit(options, site, host):
+            self.assertEqual(site.limit.remaining, share.MIB)
+            await site.pump(data(bytes(share.MIB)), Output(), upload=False)
+            await asyncio.Event().wait()
+
+        with patch.object(share, "serve", reach_limit), patch.object(share, "log"):
+            await asyncio.wait_for(share.run(args), 2)
+
+    def test_invalid_limit_is_never_silently_ignored(self):
+        for value in ["0", "-1", "invalid"]:
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
+                share.parse_args(["compute", "--limit-mib", value])
+            self.assertEqual(exc.exception.code, 2)
+
     async def test_idle_probe_never_dials_a_node(self):
-        desktop = share.Desktop(share.Budget(64))
+        desktop = share.Desktop()
         out = Output()
         eof = self.assertRaises(asyncio.IncompleteReadError)
         with patch.object(share, "physical_connect") as connect, eof:
             await desktop.open(data(bytes([5, 1, 0])), out)
         self.assertEqual(out.body, b"\x05\x00")
-        self.assertEqual(desktop.budget.used, 0)
+        self.assertEqual((desktop.uploaded, desktop.downloaded), (0, 0))
         connect.assert_not_called()
 
     async def test_forbidden_destinations_and_protocols(self):
-        desktop = share.Desktop(share.Budget(64))
+        desktop = share.Desktop()
         bad = [b"\x05\x01\x00\x03\x04test", b"\x05\x03\x00\x01", b"\x05\x02\x00\x01"]
         for literal in (
             "127.0.0.1",
@@ -85,7 +155,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         connect.assert_not_called()
 
     async def test_forward_only_numeric_public_endpoint(self):
-        desktop = share.Desktop(share.Budget(64))
+        desktop = share.Desktop()
         desktop.interface = "en1"
         literal = ipaddress.ip_address("1.1.1.1")
         with patch.object(share, "physical_connect") as connect:

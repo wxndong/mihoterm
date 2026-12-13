@@ -861,7 +861,7 @@ async fn run_network(
             let (scope, path) = enroll(profile, nodes)?;
             let count = manager.configure_peer(Some((&scope, &path)))?;
             println!(
-                "Network preference saved | {count} selected | Downloads through selected nodes also count."
+                "Network preference saved | {count} selected | Downloads on these nodes also use the desktop.\nStart the profile, run mihoterm-share on your computer, then check mihoterm network status."
             );
         }
         NetworkCommand::Disable => {

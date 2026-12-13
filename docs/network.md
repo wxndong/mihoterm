@@ -20,14 +20,17 @@ Use a development build of MihoTerm with the tested Mihomo v1.19.29 on Linux.
 These examples use an existing profile called `work`, one upstream named
 `Edge`, and a direct SSH alias called `compute`.
 
-1. On the server, check which groups can use the node.
+1. Check that the server launcher supports this feature and sees the
+   intended profile. Inspect the node's membership before enrolling it.
 
    ```sh
+   mihoterm network --help
+   mihoterm profile list
    mihoterm network plan --profile work --node Edge
    ```
 
    This command reads the profile without enrolling it. A node participates
-   in every group that selects it. **A download through Edge also counts.**
+   in every group that selects it. **A download through Edge also travels via the computer.**
    Give bulk traffic its own node or DIRECT rule to keep it off the desktop.
    Repeat `--node` to add nodes. Omit it to include every compatible static
    node, including new ones on later profile updates.
@@ -35,6 +38,8 @@ These examples use an existing profile called `work`, one upstream named
 2. Enroll once while the managed proxy is stopped. If it is running, schedule
    a maintenance window before using `mihoterm stop`. A stop breaks open
    streams. Enrolling another profile replaces the previous enrollment.
+   For a service-managed instance, use its service manager to stop and
+   start it around the enrollment instead.
 
    ```sh
    mihoterm network peer --profile work --node Edge
@@ -43,15 +48,17 @@ These examples use an existing profile called `work`, one upstream named
    ```
 
    You can start with the desktop offline. The server uses its own network
-   until a paired computer is ready.
+   until a paired computer is ready. The application keeps using the same
+   managed proxy. It needs no SSH settings or desktop proxy address.
 
 3. On macOS or Linux, run the companion from the same source revision.
    Use Python 3.8+, OpenSSH, a verified host key, and an SSH key or agent.
-   You can also export the companion from the installed server binary.
+   If you already have `mihoterm-share`, skip the first command. Otherwise
+   export the companion from the installed server binary once.
 
    ```sh
    ssh compute 'mihoterm network client' > mihoterm-share
-   python3 mihoterm-share compute --limit-mib 128
+   python3 mihoterm-share compute
    ```
 
    Check the file before executing anything retrieved over SSH. For a
@@ -81,7 +88,7 @@ run `mihoterm network disable`, and start the profile again.
 One desktop can serve multiple independently enrolled servers.
 
 ```sh
-python3 mihoterm-share compute gpu02 --limit-mib 128
+python3 mihoterm-share compute gpu02
 ```
 
 The client stays in the foreground and retries SSH failures with bounded
@@ -98,15 +105,26 @@ hold a lease on each server account's state directory.
   address before the adapter accepts application data. The first hop then
   cools down for 15 seconds. The heartbeat cannot prove Internet reachability.
 - Preference changes leave working streams in place. Sleep, network changes,
-  shutdown, and quota exhaustion can interrupt an open stream. Applications
+  shutdown, and explicit hard caps can interrupt an open stream. Applications
   must reconnect. MihoTerm never replays requests. Leave the helper running
   to reconnect after wake. It does not prevent system sleep.
-- The default 128 MiB budget counts forwarded payload in both directions
-  across all hosts and reconnects in **one client process**. It includes node
-  protocol bytes and background probes through enrolled nodes. SSH framing,
-  retries, buffering, and other traffic can add network costs. At the limit,
-  the client closes its sessions and exits. Starting it again resets the
-  budget. Server fallback still uses the server's subscription.
+
+## Transfer accounting
+
+By default, the companion **never disconnects a link based on byte count**.
+Ctrl-C prints separate upload and download counters for each SSH host. The
+directions are relative to the server. Counters survive SSH reconnects and
+start at zero on a new launch. They count forwarded bytes, including node
+protocol data, once per direction. SSH framing and network retransmissions
+can add to actual interface usage.
+
+Only pass `--limit-mib N` if interrupting streams at a fixed limit is
+acceptable. It sets a hard cap on both directions across all hosts in that
+invocation. Reaching the cap closes all those links and exits. To limit just
+one host, run it in its own process. Existing commands that explicitly pass
+`--limit-mib 128` still request that cap. Omit the option for normal use.
+Fallback can continue using your subscription. Keep bulk transfers off
+enrolled nodes with server-side routing rules.
 
 ## Trust and compatibility
 
