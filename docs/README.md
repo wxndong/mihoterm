@@ -2,12 +2,11 @@
 
 ## Using MihoTerm
 
-- [中文上手指南](getting-started.zh-CN.md) 介绍首次启动、电脑配对、流量去向和断线处理。
 - [Installation](installation.md) covers portable downloads, per-user installation, staged upgrades, and uninstall.
 - [Keyboard and CLI usage](usage.md) covers managed mode, attach mode, and everyday commands.
 - [Profiles](profiles.md) covers local YAML, subscription URLs, updates, and rollback.
 - [Connections](connections.md) and [probes](probes.md) explain the dashboard and how to interpret health checks.
-- [Desktop network lending](network.md) shows how to change the route to a proxy node over SSH.
+- [Desktop sharing](network.md) covers macOS, Linux and experimental Windows pairing.
 - [TUN](tun.md) explains optional current-user traffic capture on Linux.
 
 ## Running a Persistent Proxy

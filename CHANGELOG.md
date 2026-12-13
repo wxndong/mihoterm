@@ -9,18 +9,12 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- [Pair a running server from your computer](docs/network.md) over SSH.
-  Pick the proxy nodes that should use the computer’s network. The server
-  keeps its rules and node choices. Direct traffic and other nodes keep
-  their usual paths. Changing the shared nodes reloads the active profile
-  without stopping the proxy.
-- Manage several servers from one computer. On macOS, choose which
-  connections to start at login. The Linux client runs in the foreground.
-- Switch networks with `n` without changing Rule, Global or Direct mode.
-  If the computer goes offline, new connections fall back to the server
-  and switch back after recovery. Interrupted streams must reconnect.
-- See upload and download totals per server on foreground exit. Transfers
-  have no default cap. Downloads on a shared node use the computer too.
+- [Share a computer’s network](docs/network.md) with multiple Linux
+  servers. Choose nodes on macOS, Linux or Windows (experimental).
+  macOS can also start sharing at login.
+- Press `n` to switch networks without changing proxy mode. New connections
+  fall back to the server if the computer disconnects.
+- See upload and download totals per server. No data cap applies by default.
 
 ### Fixed
 
