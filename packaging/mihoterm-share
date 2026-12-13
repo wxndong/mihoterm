@@ -400,9 +400,7 @@ async def windows_session(args, desktop):
 
 
 async def openssh_session(args, desktop):
-    directory = await asyncio.get_running_loop().run_in_executor(
-        None, remote, args, args.server, "directory"
-    )
+    directory = await query_remote(args, args.server, "directory")
     path, nonce = socket_lease(directory)
     with tempfile.TemporaryDirectory(prefix="mt-", dir="/tmp") as tmp:
         local = os.path.join(tmp, "link")
@@ -471,7 +469,7 @@ async def serve(args, desktop, host):
 async def confirm_path(args, host):
     with contextlib.suppress(*ERRORS):
         await asyncio.sleep(4)
-        await asyncio.get_running_loop().run_in_executor(None, show_status, args, host, True)
+        await show_status(args, host, wait=True)
 
 
 async def run(args):
@@ -534,29 +532,41 @@ def network_command(args, *parts):
 
 
 def remote(args, host, *parts):
+    return asyncio.run(query_remote(args, host, *parts))
+
+
+async def query_remote(args, host, *parts):
     cmd = network_command(args, *parts)
     if sys.platform == "win32":
-        proc = asyncio.run(windows_command(host, cmd))
+        proc = await windows_command(host, cmd)
+        output, errors = proc.stdout, proc.stderr
     else:
-        proc = subprocess.run(
-            [*SSH, host, cmd],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=60,
+        proc = await asyncio.create_subprocess_exec(
+            *SSH,
+            host,
+            cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), 60)
+            output = stdout.decode()
+            errors = stderr.decode(errors="replace")
+        finally:
+            await close_process(proc)
     if proc.returncode == 255:
         raise ValueError(
             tr("SSH 连接失败，请检查主机密钥和免密登录。", "Check trusted SSH access.")
         )
     if proc.returncode != 0:
-        error = proc.stderr.strip().splitlines()
+        error = errors.strip().splitlines()
         detail = ascii(error[0][:220]) if error else f"exit {proc.returncode}"
         raise ValueError(
             tr("请确认服务器已运行支持配对的 MihoTerm。", "Check the running server build.")
             + f" ({detail})"
         )
-    return proc.stdout.strip()
+    return output.strip()
 
 
 def choose_nodes(info, edit=False):
@@ -695,10 +705,10 @@ class LoginAgent:
         self.script.unlink(missing_ok=True)
 
 
-def show_status(args, host, wait=False):
+async def show_status(args, host, wait=False):
     deadline = time.monotonic() + (15 if wait else 0)
     while True:
-        status = remote(args, host, "status")
+        status = await query_remote(args, host, "status")
         if not status.isprintable():
             raise ValueError("invalid network status")
         if "via desktop" in status:
@@ -707,7 +717,7 @@ def show_status(args, host, wait=False):
         if time.monotonic() >= deadline:
             print(f"[{host}] {status}", flush=True)
             return
-        time.sleep(2)
+        await asyncio.sleep(2)
 
 
 def setup_host(args, host):
@@ -744,7 +754,7 @@ def setup_host(args, host):
                     )
                 )
             else:
-                show_status(args, host)
+                asyncio.run(show_status(args, host))
             return False
     else:
         physical_interface(host, args.interface)
@@ -797,7 +807,7 @@ def setup_host(args, host):
                 "Login agent installed. Reopen to manage or remove.",
             )
         )
-    show_status(args, host, wait=True)
+    asyncio.run(show_status(args, host, wait=True))
     return False
 
 

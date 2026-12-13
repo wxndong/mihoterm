@@ -232,6 +232,25 @@ class PlatformTests(unittest.IsolatedAsyncioTestCase):
             ), self.assertRaises(OSError):
                 share.linux_route_source(addr, 443, "lan0")
 
+    async def test_stopping_during_a_status_check_cannot_announce_a_new_connection(self):
+        started = asyncio.Event()
+
+        async def check(*_args):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(share, "query_remote", side_effect=check), patch(
+            "builtins.print"
+        ) as output:
+            task = asyncio.create_task(
+                share.show_status(share.parse_args(["lab"]), "lab", wait=True)
+            )
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            output.assert_not_called()
+
     async def test_windows_uses_an_ssh_channel_without_a_local_listener(self):
         args = share.parse_args(["compute"])
         args.server = "compute"
