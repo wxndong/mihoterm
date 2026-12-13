@@ -305,7 +305,8 @@ class PlatformTests(unittest.IsolatedAsyncioTestCase):
         )
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             await share.bind_interface(sock, ipaddress.ip_address("127.0.0.1"), 443, index)
-            self.assertEqual(sock.getsockopt(socket.IPPROTO_IP, 31, 4), struct.pack("!I", index))
+            # Winsock accepts network order on set and returns the native DWORD on get.
+            self.assertEqual(sock.getsockopt(socket.IPPROTO_IP, 31), index)
 
 
 class PairingTests(unittest.TestCase):
