@@ -70,9 +70,52 @@ def log(message):
     print(time.strftime("%H:%M:%S"), message, file=sys.stderr, flush=True)
 
 
+# Return one numeric adapter index. Do not interpolate user input into PowerShell.
+WINDOWS_ROUTE = r"""
+$ErrorActionPreference = 'Stop'
+$physical = @(Get-NetAdapter -Physical | Where-Object Status -eq 'Up')
+$routes = foreach ($ip in $env:MIHOTERM_ADDRESSES.Split(',')) {
+    $ids = @(Find-NetRoute -RemoteIPAddress $ip |
+        Select-Object -ExpandProperty InterfaceIndex -Unique)
+    if ($ids.Count -ne 1 -or $physical.ifIndex -notcontains $ids[0]) { exit 1 }
+    $ids[0]
+}
+if ($env:MIHOTERM_INTERFACE) {
+    $routes = @($physical | Where-Object Name -eq $env:MIHOTERM_INTERFACE |
+        Select-Object -ExpandProperty ifIndex)
+}
+$routes | Sort-Object -Unique
+"""
+
+
+def windows_interface(addresses, requested):
+    output = subprocess.check_output(
+        ["powershell.exe", "-NoLogo", "-NonInteractive", "-NoProfile", "-Command", WINDOWS_ROUTE],
+        env=dict(
+            os.environ, MIHOTERM_ADDRESSES=",".join(addresses), MIHOTERM_INTERFACE=requested or ""
+        ),
+        text=True,
+        timeout=15,
+    ).strip()
+    if not output.isdecimal() or not 0 < int(output) < 2**32:
+        raise ValueError("choose a physical adapter with --interface")
+    return int(output)
+
+
+def physical_device(name):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name):
+        return False
+    if sys.platform.startswith("linux"):
+        # Linux names are configurable. A prefix alone cannot identify a NIC.
+        return (Path("/sys/class/net") / name / "device").exists()
+    return sys.platform == "darwin" and bool(re.fullmatch(r"en[0-9]+", name))
+
+
 def physical_interface(host, requested):
-    """Avoid a second paid SSH hop. Check again after each reconnection."""
-    config = subprocess.check_output(["ssh", "-G", "-T", host], timeout=10, text=True)
+    """Verify the SSH route again on each connection."""
+    config = subprocess.check_output(
+        ["ssh", "-G", "-T", host], timeout=10, text=True, encoding="utf-8"
+    )
     opts = dict(
         line.split(None, 1) for line in config.splitlines() if len(line.split(None, 1)) == 2
     )
@@ -82,30 +125,71 @@ def physical_interface(host, requested):
         raise ValueError("unable to determine the SSH hostname")
     if any(k in opts for k in ("localforward", "remoteforward", "dynamicforward")):
         raise ValueError("use an SSH alias without other port forwards")
-    addresses = socket.getaddrinfo(opts["hostname"], None, type=socket.SOCK_STREAM)
+    addresses = {
+        row[4][0] for row in socket.getaddrinfo(opts["hostname"], None, type=socket.SOCK_STREAM)
+    }
+    if sys.platform == "win32":
+        return windows_interface(addresses, requested)
     devices = set()
-    for address in {row[4][0] for row in addresses}:
+    for address in addresses:
         if sys.platform == "darwin":
             cmd = ["/sbin/route", "-n", "get", "-inet6" if ":" in address else "-inet", address]
             pattern = r"interface:\s+(\S+)"
         elif sys.platform.startswith("linux"):
             cmd, pattern = ["ip", "route", "get", address], r"\bdev\s+(\S+)"
         else:
-            raise ValueError("network lending supports macOS and Linux")
-        route = subprocess.check_output(cmd, text=True, timeout=5)
-        match = re.search(pattern, route)
-        if not match:
-            raise ValueError("unable to verify the SSH route")
+            raise ValueError("network sharing supports macOS, Linux and Windows")
+        match = re.search(pattern, subprocess.check_output(cmd, text=True, timeout=5))
+        if not match or not physical_device(match.group(1)):
+            raise ValueError("SSH must use a physical network interface")
         devices.add(match.group(1))
-    if not devices or any(not re.fullmatch(r"(en|eth|wl)[a-zA-Z0-9_.-]+", d) for d in devices):
-        raise ValueError("the SSH route must use a physical Ethernet or Wi-Fi interface")
     if not requested and len(devices) != 1:
         raise ValueError("choose the physical egress with --interface")
     name = requested or next(iter(devices))
-    if not re.fullmatch(r"(en|eth|wl)[a-zA-Z0-9_.-]+", name):
+    if not physical_device(name):
         raise ValueError("choose a physical Ethernet or Wi-Fi interface")
     socket.if_nametoindex(name)
     return name
+
+
+def linux_route_source(address, port, interface):
+    """Older kernels restrict SO_BINDTODEVICE. Require a matching TCP route."""
+    route = subprocess.check_output(
+        ["ip", "route", "get", str(address), "ipproto", "tcp", "dport", str(port)],
+        text=True,
+        timeout=1,
+    ).splitlines()
+    match = re.search(r"\bdev\s+(\S+).*?\bsrc\s+(\S+)", route[0] if route else "")
+    if not match or match.group(1) != interface:
+        raise OSError("no verified physical route")
+    source = ipaddress.ip_address(match.group(2))
+    if source.version != address.version or source.is_unspecified:
+        raise OSError("invalid interface source address")
+    return str(source)
+
+
+async def bind_interface(sock, address, port, interface):
+    ipv4 = address.version == 4
+    level = socket.IPPROTO_IP if ipv4 else socket.IPPROTO_IPV6
+    if sys.platform == "darwin":
+        # IP_BOUND_IF / IPV6_BOUND_IF
+        sock.setsockopt(level, 25 if ipv4 else 125, socket.if_nametoindex(interface))
+    elif sys.platform == "win32":
+        # Winsock IP_UNICAST_IF takes network order, IPV6_UNICAST_IF host order.
+        sock.setsockopt(level, 31, struct.pack("!I" if ipv4 else "=I", interface))
+    elif sys.platform.startswith("linux"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
+        except PermissionError:
+            source = await asyncio.get_running_loop().run_in_executor(
+                None, linux_route_source, address, port, interface
+            )
+            # Linux IP_UNICAST_IF and IPV6_UNICAST_IF both take network byte order.
+            index = struct.pack("!I", socket.if_nametoindex(interface))
+            sock.setsockopt(level, 50 if ipv4 else 76, index)
+            sock.bind((source, 0))
+    else:
+        raise ValueError("unsupported interface binding")
 
 
 async def physical_connect(address, port, interface):
@@ -114,15 +198,7 @@ async def physical_connect(address, port, interface):
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         sock.setblocking(False)
-        if sys.platform == "darwin":
-            level, option = (
-                (socket.IPPROTO_IP, 25) if family == socket.AF_INET else (socket.IPPROTO_IPV6, 125)
-            )  # IP_BOUND_IF / IPV6_BOUND_IF
-            sock.setsockopt(level, option, socket.if_nametoindex(interface))
-        elif sys.platform.startswith("linux"):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
-        else:
-            raise ValueError("unsupported interface binding")
+        await bind_interface(sock, address, port, interface)
         await asyncio.get_running_loop().sock_connect(sock, (str(address), port))
         return await asyncio.open_connection(sock=sock)
     except BaseException:
@@ -258,64 +334,121 @@ async def close_process(proc):
         await proc.wait()
 
 
-async def session(args, desktop, local):
-    loop = asyncio.get_running_loop()
-    desktop.interface = await loop.run_in_executor(
-        None, physical_interface, args.server, args.interface
-    )
-    proc = await asyncio.create_subprocess_exec(
-        *SSH,
-        args.server,
-        network_command(args, "directory"),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-    )
+def load_asyncssh():
+    if sys.version_info < (3, 10):
+        raise ValueError("Windows requires Python 3.10 or newer")
     try:
-        output, _ = await asyncio.wait_for(proc.communicate(), 20)
-    finally:
-        await close_process(proc)
-    directory = output.decode().strip()
-    if proc.returncode or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", directory):
+        import asyncssh
+    except ImportError as exc:
+        raise ValueError("Windows needs AsyncSSH. Run: py -3 -m pip install asyncssh") from exc
+    return asyncssh
+
+
+@contextlib.asynccontextmanager
+async def windows_connection(host):
+    """Use the server's private Unix socket without a local listener on Windows."""
+    ssh = load_asyncssh()
+    user, _, name = host.rpartition("@")
+    options = dict(
+        tunnel=None,
+        proxy_command=None,
+        agent_forwarding=False,
+        password_auth=False,
+        kbdint_auth=False,
+        connect_timeout=10,
+        keepalive_interval=15,
+        keepalive_count_max=3,
+        known_hosts=str(Path.home() / ".ssh" / "known_hosts"),
+    )
+    if user:
+        options["username"] = user
+    try:
+        async with ssh.connect(name, **options) as conn:
+            yield conn
+    except ssh.Error as exc:
+        raise OSError(f"SSH connection failed ({type(exc).__name__})") from exc
+
+
+async def windows_command(host, command):
+    async with windows_connection(host) as conn:
+        return await conn.run(command, timeout=60)
+
+
+def socket_lease(directory):
+    if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", directory):
         raise ValueError("check SSH, the remote MihoTerm path and network enrollment")
     nonce = secrets.token_hex(8)
     path = f"{directory}/{nonce}.sock"
     if len(path) > 107:
         raise ValueError("remote socket path too long")
-    proc = await asyncio.create_subprocess_exec(
-        *SSH,
-        "-R",
-        f"{path}:{local}",
-        args.server,
-        network_command(args, "attach", nonce),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
+    return path, nonce
+
+
+async def windows_session(args, desktop):
+    async with windows_connection(args.server) as conn:
+        result = await conn.run(network_command(args, "directory"), check=True, timeout=20)
+        path, nonce = socket_lease(result.stdout.strip())
+        listener = await asyncio.wait_for(conn.start_unix_server(lambda: desktop.handle, path), 20)
+        async with listener:
+            proc = await asyncio.wait_for(
+                conn.create_process(network_command(args, "attach", nonce), encoding=None), 20
+            )
+            try:
+                await maintain_lease(args.server, desktop, proc)
+            finally:
+                proc.close()
+
+
+async def openssh_session(args, desktop):
+    directory = await asyncio.get_running_loop().run_in_executor(
+        None, remote, args, args.server, "directory"
     )
-    try:
-        if await asyncio.wait_for(proc.stdout.readline(), 20) != b"READY\n":
-            raise ValueError("check the SSH socket permission or an existing lease")
-        log(
-            f"[{args.server}] Connected via {desktop.interface}. Server retains control of nodes and rules."
-        )
+    path, nonce = socket_lease(directory)
+    with tempfile.TemporaryDirectory(prefix="mt-", dir="/tmp") as tmp:
+        local = os.path.join(tmp, "link")
+        server = await asyncio.start_unix_server(desktop.handle, path=local, limit=65536)
+        async with server:
+            proc = await asyncio.create_subprocess_exec(
+                *SSH,
+                "-R",
+                f"{path}:{local}",
+                args.server,
+                network_command(args, "attach", nonce),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+            )
+            try:
+                await maintain_lease(args.server, desktop, proc)
+            finally:
+                await close_process(proc)
+
+
+async def maintain_lease(host, desktop, proc):
+    if await asyncio.wait_for(proc.stdout.readline(), 20) != b"READY\n":
+        raise ValueError("check the SSH socket permission or an existing lease")
+    log(f"[{host}] Connected via {desktop.interface}. Server retains control of nodes and rules.")
+    then = time.time()
+    while True:
+        if not 0 <= time.time() - then < 20:
+            raise OSError("resuming after a time gap")
         then = time.time()
-        while True:
-            if not 0 <= time.time() - then < 20:
-                raise OSError("resuming after a time gap")
-            then = time.time()
-            proc.stdin.write(b"\x01")
-            await proc.stdin.drain()
-            if await asyncio.wait_for(proc.stdout.readexactly(1), 6) != b"\x01":
-                raise OSError("heartbeat failed")
-            await asyncio.sleep(6)
-    finally:
-        await close_process(proc)
+        proc.stdin.write(b"\x01")
+        await proc.stdin.drain()
+        if await asyncio.wait_for(proc.stdout.readexactly(1), 6) != b"\x01":
+            raise OSError("heartbeat failed")
+        await asyncio.sleep(6)
 
 
-async def supervise(args, desktop, local):
+async def supervise(args, desktop):
+    session = windows_session if sys.platform == "win32" else openssh_session
     delay = 1
     while True:
         start = time.monotonic()
         try:
-            await session(args, desktop, local)
+            desktop.interface = await asyncio.get_running_loop().run_in_executor(
+                None, physical_interface, args.server, args.interface
+            )
+            await session(args, desktop)
         except ERRORS as exc:
             if args.once:
                 raise
@@ -329,14 +462,10 @@ async def supervise(args, desktop, local):
 async def serve(args, desktop, host):
     options = copy.copy(args)
     options.server = host
-    with tempfile.TemporaryDirectory(prefix="mt-", dir="/tmp") as tmp:
-        path = os.path.join(tmp, "link")
-        server = await asyncio.start_unix_server(desktop.handle, path=path, limit=65536)
-        async with server:
-            if args.setup:
-                await asyncio.gather(supervise(options, desktop, path), confirm_path(args, host))
-            else:
-                await supervise(options, desktop, path)
+    if args.setup:
+        await asyncio.gather(supervise(options, desktop), confirm_path(args, host))
+    else:
+        await supervise(options, desktop)
 
 
 async def confirm_path(args, host):
@@ -350,8 +479,10 @@ async def run(args):
     desktops = {host: Desktop(limit) for host in args.hosts}
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+    # Windows ProactorEventLoop uses asyncio.run's Ctrl-C handling.
+    if sys.platform != "win32":
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop.set)
     tasks = {asyncio.create_task(serve(args, site, host)) for host, site in desktops.items()}
     tasks.add(asyncio.create_task(stop.wait()))
     if limit is not None:
@@ -403,18 +534,22 @@ def network_command(args, *parts):
 
 
 def remote(args, host, *parts):
-    proc = subprocess.run(
-        [*SSH, host, network_command(args, *parts)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    cmd = network_command(args, *parts)
+    if sys.platform == "win32":
+        proc = asyncio.run(windows_command(host, cmd))
+    else:
+        proc = subprocess.run(
+            [*SSH, host, cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+        )
     if proc.returncode == 255:
         raise ValueError(
             tr("SSH 连接失败，请检查主机密钥和免密登录。", "Check trusted SSH access.")
         )
-    if proc.returncode:
+    if proc.returncode != 0:
         error = proc.stderr.strip().splitlines()
         detail = ascii(error[0][:220]) if error else f"exit {proc.returncode}"
         raise ValueError(
@@ -636,14 +771,14 @@ def setup_host(args, host):
                 "1 Share now and at login   2 This session only",
             )
         else:
-            prompt = tr("2 开始共享", "2 Start sharing")
+            prompt = tr("1 开始共享", "1 Start sharing")
         action = (
             input(prompt + tr("   E 改选   ↵ 取消 > ", "   E Edit   ↵ Cancel > ")).strip().lower()
         )
         if action != "e":
             break
         edit = True
-    if action == "2" and not installed:
+    if not installed and action == ("2" if agent else "1"):
         foreground = True
     elif agent and action == "1":
         foreground = False
@@ -730,6 +865,8 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     try:
+        if sys.platform == "win32":
+            load_asyncssh()
         if args.setup:
             args.hosts = setup(args)
             if not args.hosts:

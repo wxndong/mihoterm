@@ -7,12 +7,16 @@ import importlib.machinery
 import importlib.util
 import ipaddress
 import json
+import os
 import plistlib
 import shlex
+import socket
+import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "packaging" / "mihoterm-share"
 loader = importlib.machinery.SourceFileLoader("share", str(SCRIPT))
@@ -184,6 +188,107 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 share.physical_interface("demo", None)
 
 
+class PlatformTests(unittest.IsolatedAsyncioTestCase):
+    def test_windows_route_uses_one_physical_adapter(self):
+        options = ["hostname 192.0.2.1\n", "9\r\n"]
+        requested = "Ethernet 2"
+        with patch.object(share.sys, "platform", "win32"), patch.object(
+            share.subprocess, "check_output", side_effect=options
+        ) as run:
+            self.assertEqual(share.physical_interface("lab", requested), 9)
+            self.assertEqual(run.call_args.kwargs["env"]["MIHOTERM_INTERFACE"], requested)
+            self.assertNotIn(requested, run.call_args.args[0][-1])
+        for output in ("", "0", "1\n2", "tun0"):
+            with patch.object(
+                share.subprocess, "check_output", return_value=output
+            ), self.assertRaises(ValueError):
+                share.windows_interface(["192.0.2.1"], None)
+
+    async def test_winsock_adapter_indexes_use_the_correct_byte_order(self):
+        for addr, level, order in [
+            ("1.1.1.1", socket.IPPROTO_IP, "!I"),
+            ("2606:4700:4700::1111", socket.IPPROTO_IPV6, "=I"),
+        ]:
+            sock = MagicMock()
+            with patch.object(share.sys, "platform", "win32"):
+                await share.bind_interface(sock, ipaddress.ip_address(addr), 443, 3)
+            sock.setsockopt.assert_called_once_with(level, 31, struct.pack(order, 3))
+
+    async def test_linux_unprivileged_binding_checks_route_and_source(self):
+        sock = MagicMock()
+        sock.setsockopt.side_effect = [PermissionError(), None]
+        addr = ipaddress.ip_address("1.1.1.1")
+        with patch.object(share.sys, "platform", "linux"), patch.object(
+            socket, "SO_BINDTODEVICE", 25, create=True
+        ), patch.object(socket, "if_nametoindex", return_value=5, create=True), patch.object(
+            share.subprocess, "check_output", return_value="1.1.1.1 dev lan0 src 192.0.2.3"
+        ):
+            await share.bind_interface(sock, addr, 443, "lan0")
+        sock.setsockopt.assert_called_with(socket.IPPROTO_IP, 50, struct.pack("!I", 5))
+        sock.bind.assert_called_once_with(("192.0.2.3", 0))
+        for desc in ("1.1.1.1 dev tun0 src 192.0.2.1", "1.1.1.1 dev lan0 src 0.0.0.0", ""):
+            with patch.object(
+                share.subprocess, "check_output", return_value=desc
+            ), self.assertRaises(OSError):
+                share.linux_route_source(addr, 443, "lan0")
+
+    async def test_windows_uses_an_ssh_channel_without_a_local_listener(self):
+        args = share.parse_args(["compute"])
+        args.server = "compute"
+        connection = MagicMock()
+        connection.run = AsyncMock()
+        connection.run.return_value.stdout = "/private/state\n"
+        connection.start_unix_server = AsyncMock()
+        connection.create_process = AsyncMock(return_value=MagicMock())
+        desktop = share.Desktop()
+        with patch.object(share, "windows_connection") as session, patch.object(
+            share, "maintain_lease"
+        ) as keep:
+            session.return_value.__aenter__.return_value = connection
+            await share.windows_session(args, desktop)
+        callback, path = connection.start_unix_server.call_args.args
+        self.assertRegex(path, r"^/private/state/[0-9a-f]{16}\.sock$")
+        self.assertEqual(callback(), desktop.handle)
+        self.assertIn("attach " + Path(path).stem, connection.create_process.call_args.args[0])
+        keep.assert_awaited_once()
+        connection.create_process.return_value.close.assert_called_once()
+
+    async def test_windows_rejects_a_failed_host_check_before_forwarding(self):
+        class HostError(Exception):
+            pass
+
+        lib = MagicMock()
+        lib.Error = HostError
+        lib.connect.return_value.__aenter__.side_effect = HostError()
+        with patch.object(share, "load_asyncssh", return_value=lib), self.assertRaises(OSError):
+            await share.windows_command("alex@lab", "test")
+        opts = lib.connect.call_args.kwargs
+        self.assertEqual(opts["username"], "alex")
+        self.assertTrue(opts["known_hosts"])
+        self.assertFalse(opts["agent_forwarding"])
+        self.assertFalse(opts["password_auth"])
+        self.assertIsNone(opts["proxy_command"])
+
+    @unittest.skipUnless(sys.platform == "win32", "requires native Winsock")
+    async def test_windows_native_loopback_adapter(self):
+        self.assertTrue(share.load_asyncssh())
+        index = int(
+            share.subprocess.check_output(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-NetIPAddress -IPAddress 127.0.0.1).InterfaceIndex",
+                ],
+                text=True,
+            )
+        )
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            await share.bind_interface(sock, ipaddress.ip_address("127.0.0.1"), 443, index)
+            self.assertEqual(sock.getsockopt(socket.IPPROTO_IP, 31, 4), struct.pack("!I", index))
+
+
 class PairingTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -201,6 +306,7 @@ class PairingTests(unittest.TestCase):
         self.mock(Path, "home", return_value=self.home)
         self.mock(share, "use_chinese", return_value=False)
         self.mock(share.sys, "platform", "darwin")
+        self.mock(os, "getuid", create=True, return_value=501)
         self.mock(share, "physical_interface", return_value="en0")
         self.mock(builtins, "print")
         self.launch = self.mock(share.LoginAgent, "launchctl")
@@ -210,6 +316,15 @@ class PairingTests(unittest.TestCase):
         p = patch.object(*args, **kwargs)
         self.addCleanup(p.stop)
         return p.start()
+
+    def test_foreground_pairing_on_linux_and_windows(self):
+        remote = self.mock(share, "remote", return_value=json.dumps(self.info))
+        self.mock(builtins, "input", return_value="1")
+        for platform in ("linux", "win32"):
+            with patch.object(share.sys, "platform", platform):
+                self.assertEqual(share.setup(self.args), ["compute"])
+                self.assertEqual(remote.call_args.args[-1], "--node=Edge")
+        self.launch.assert_not_called()
 
     def test_single_selected_node_requires_one_confirmation(self):
         remote = self.mock(share, "remote", return_value=json.dumps(self.info))
@@ -250,6 +365,7 @@ class PairingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             share.choose_nodes(self.info)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file permissions")
     def test_login_agents_are_independent_and_removable_offline(self):
         a, b = share.LoginAgent("compute"), share.LoginAgent("gpu")
         for agent in (a, b):
@@ -272,6 +388,7 @@ class PairingTests(unittest.TestCase):
         self.assertFalse(a.script.exists())
         self.assertTrue(b.script.exists())
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file permissions")
     def test_failed_bootstrap_leaves_no_job(self):
         agent = share.LoginAgent("compute")
         self.launch.side_effect = OSError("bootstrap failed")

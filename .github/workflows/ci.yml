@@ -10,6 +10,20 @@ permissions:
   contents: read
 
 jobs:
+  desktop:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'Windows'
+        run: python -m pip install asyncssh==2.24.2
+      - run: python -B tests/test-share.py
+
   local-equivalent:
     runs-on: ubuntu-latest
     steps:
