@@ -2,9 +2,14 @@
 """Offline tests for the embedded desktop companion."""
 
 import asyncio
+import builtins
 import importlib.machinery
 import importlib.util
 import ipaddress
+import json
+import plistlib
+import shlex
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -177,6 +182,119 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 share.subprocess, "check_output", side_effect=["hostname 127.0.0.1", route]
             ), self.assertRaises(ValueError):
                 share.physical_interface("demo", None)
+
+
+class PairingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.args = share.parse_args(["--setup", "compute", "--remote-bin", "/opt/mihoterm"])
+        self.info = {
+            "version": 1,
+            "profile": "work",
+            "revision": "a" * 64,
+            "nodes": ["Bulk", "Edge"],
+            "selected": {"Edge": ["Work", "Media"]},
+            "enrolled": None,
+        }
+        self.mock(Path, "home", return_value=self.home)
+        self.mock(share, "use_chinese", return_value=False)
+        self.mock(share.sys, "platform", "darwin")
+        self.mock(share, "physical_interface", return_value="en0")
+        self.mock(builtins, "print")
+        self.launch = self.mock(share.LoginAgent, "launchctl")
+        self.launch.return_value.returncode = 0
+
+    def mock(self, *args, **kwargs):
+        p = patch.object(*args, **kwargs)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def test_single_selected_node_requires_one_confirmation(self):
+        remote = self.mock(share, "remote", return_value=json.dumps(self.info))
+        answer = self.mock(builtins, "input", side_effect=["2"])
+        self.assertEqual(share.setup(self.args), ["compute"])
+        answer.assert_called_once()
+        self.assertEqual(
+            remote.call_args.args[2:], ("pair", "--revision=" + "a" * 64, "--node=Edge")
+        )
+        self.launch.assert_not_called()
+
+    def test_cancel_never_writes_to_either_host(self):
+        remote = self.mock(share, "remote", return_value=json.dumps(self.info))
+        self.mock(builtins, "input", side_effect=[""])
+        self.assertEqual(share.setup(self.args), [])
+        remote.assert_called_once_with(self.args, "compute", "inspect")
+        self.launch.assert_not_called()
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_edit_does_not_expand_to_all_on_empty_or_invalid_input(self):
+        self.mock(builtins, "input", side_effect=["?", "-1", "3", "1 1", ""])
+        self.assertEqual(share.choose_nodes(self.info, edit=True), ["Bulk"])
+        self.assertEqual(share.choose_nodes(self.info, edit=True), [])
+
+    def test_stale_scope_is_never_auto_replaced(self):
+        self.info["enrolled"] = ["Removed"]
+        self.mock(builtins, "input", side_effect=[""])
+        self.assertEqual(share.choose_nodes(self.info), [])
+
+    def test_host_and_node_names_cannot_become_commands(self):
+        for bad in ["-oProxyCommand=yes", "host;exit", "host\n"]:
+            with self.assertRaises(ValueError):
+                share.validate_hosts([bad])
+        name = "--node=-🚦 'Edge'; $(exit 1)"
+        command = share.network_command(self.args, "pair", name)
+        self.assertEqual(shlex.split(command)[-2:], ["pair", name])
+        self.info["nodes"] = ["\x1b[2J"]
+        with self.assertRaises(ValueError):
+            share.choose_nodes(self.info)
+
+    def test_login_agents_are_independent_and_removable_offline(self):
+        a, b = share.LoginAgent("compute"), share.LoginAgent("gpu")
+        for agent in (a, b):
+            agent.install(self.args)
+            self.assertEqual(agent.options().remote_bin, self.args.remote_bin)
+            self.assertEqual(agent.script.read_bytes(), SCRIPT.read_bytes())
+            self.assertEqual(agent.plist.stat().st_mode & 0o777, 0o600)
+            job = plistlib.loads(agent.plist.read_bytes())
+            self.assertTrue(job["KeepAlive"])
+            self.assertNotIn("--setup", job["ProgramArguments"])
+            self.assertNotIn("--limit-mib", job["ProgramArguments"])
+            self.assertEqual(job["ProgramArguments"][2], agent.host)
+            self.launch.assert_called_with("bootstrap", agent.domain, str(agent.plist))
+        self.assertEqual(sorted(share.LoginAgent.hosts()), ["compute", "gpu"])
+        self.mock(builtins, "input", side_effect=["5"])
+        remote = self.mock(share, "remote")
+        self.assertEqual(share.setup(self.args), [])
+        remote.assert_not_called()
+        self.assertEqual(share.LoginAgent.hosts(), ["gpu"])
+        self.assertFalse(a.script.exists())
+        self.assertTrue(b.script.exists())
+
+    def test_failed_bootstrap_leaves_no_job(self):
+        agent = share.LoginAgent("compute")
+        self.launch.side_effect = OSError("bootstrap failed")
+        with self.assertRaises(OSError):
+            agent.install(self.args)
+        self.assertFalse(agent.script.exists())
+        self.assertFalse(agent.plist.exists())
+
+    def test_setup_refuses_to_ignore_a_cap(self):
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            share.parse_args(["--setup", "--limit-mib", "1"])
+
+    def test_multiple_hosts_do_not_share_node_choices(self):
+        self.args.hosts.append("gpu")
+        second = dict(self.info, selected={"Bulk": ["Work"]})
+        remote = self.mock(
+            share, "remote", side_effect=[json.dumps(self.info), "", json.dumps(second), ""]
+        )
+        self.mock(builtins, "input", side_effect=["2", "2"])
+        self.assertEqual(share.setup(self.args), ["compute", "gpu"])
+        self.assertEqual(
+            [c.args[-1] for c in remote.call_args_list[1::2]], ["--node=Edge", "--node=Bulk"]
+        )
 
 
 if __name__ == "__main__":

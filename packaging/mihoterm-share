@@ -5,8 +5,12 @@ import argparse
 import asyncio
 import contextlib
 import copy
+import functools
+import hashlib
 import ipaddress
+import json
 import os
+import plistlib
 import random
 import re
 import secrets
@@ -18,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 MIB = 1024 * 1024
 MAX_CLIENTS = 128  # Matches the managed server's concurrent connection limit.
@@ -56,6 +61,9 @@ ERRORS = (
     subprocess.SubprocessError,
     ValueError,
 )
+
+
+SETUP_ERRORS = ERRORS + (KeyError, TypeError, AttributeError, plistlib.InvalidFileException)
 
 
 def log(message):
@@ -255,11 +263,10 @@ async def session(args, desktop, local):
     desktop.interface = await loop.run_in_executor(
         None, physical_interface, args.server, args.interface
     )
-    remote = "env TOKIO_WORKER_THREADS=2 " + shlex.quote(args.remote_bin) + " network "
     proc = await asyncio.create_subprocess_exec(
         *SSH,
         args.server,
-        remote + "directory",
+        network_command(args, "directory"),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
     )
@@ -279,7 +286,7 @@ async def session(args, desktop, local):
         "-R",
         f"{path}:{local}",
         args.server,
-        remote + "attach " + nonce,
+        network_command(args, "attach", nonce),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
     )
@@ -326,7 +333,16 @@ async def serve(args, desktop, host):
         path = os.path.join(tmp, "link")
         server = await asyncio.start_unix_server(desktop.handle, path=path, limit=65536)
         async with server:
-            await supervise(options, desktop, path)
+            if args.setup:
+                await asyncio.gather(supervise(options, desktop, path), confirm_path(args, host))
+            else:
+                await supervise(options, desktop, path)
+
+
+async def confirm_path(args, host):
+    with contextlib.suppress(*ERRORS):
+        await asyncio.sleep(4)
+        await asyncio.get_running_loop().run_in_executor(None, show_status, args, host, True)
 
 
 async def run(args):
@@ -357,9 +373,334 @@ async def run(args):
             )
 
 
+@functools.lru_cache(maxsize=1)
+def use_chinese():
+    language = os.environ.get("LC_ALL") or os.environ.get("LANG", "")
+    if sys.platform == "darwin" and language.startswith(("C", "POSIX", "UTF-")):
+        with contextlib.suppress(*ERRORS):
+            language = subprocess.check_output(
+                ["/usr/bin/defaults", "read", "-g", "AppleLocale"],
+                text=True,
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+            )
+    return language.lower().startswith("zh")
+
+
+def tr(zh, en):
+    return zh if use_chinese() else en
+
+
+def validate_hosts(hosts):
+    if not hosts or len(hosts) != len(set(hosts)):
+        raise ValueError("enter one or more distinct SSH hosts")
+    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", host) for host in hosts):
+        raise ValueError("use a known SSH alias or user@host")
+
+
+def network_command(args, *parts):
+    return shlex.join(["env", "TOKIO_WORKER_THREADS=2", args.remote_bin, "network", *parts])
+
+
+def remote(args, host, *parts):
+    proc = subprocess.run(
+        [*SSH, host, network_command(args, *parts)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode == 255:
+        raise ValueError(
+            tr("SSH 连接失败，请检查主机密钥和免密登录。", "Check trusted SSH access.")
+        )
+    if proc.returncode:
+        error = proc.stderr.strip().splitlines()
+        detail = ascii(error[0][:220]) if error else f"exit {proc.returncode}"
+        raise ValueError(
+            tr("请确认服务器已运行支持配对的 MihoTerm。", "Check the running server build.")
+            + f" ({detail})"
+        )
+    return proc.stdout.strip()
+
+
+def choose_nodes(info, edit=False):
+    """Show current selections first. Empty input must never expand the scope."""
+    if not isinstance(info, dict) or info.get("version") != 1:
+        raise ValueError("incompatible server pairing protocol")
+    nodes, selected = info["nodes"], info["selected"]
+    enrolled = info["enrolled"]
+    if not nodes or not re.fullmatch(r"[a-f0-9]{64}", info["revision"]):
+        raise ValueError("no compatible nodes or invalid revision")
+    names = [info["profile"], *nodes, *selected, *(enrolled or ())]
+    for groups in selected.values():
+        names.extend(groups)
+    if not all(isinstance(s, str) and s and s.isprintable() for s in names):
+        raise ValueError("invalid profile, node or group name")
+    saved = set(enrolled or ())
+    preferred = [n for n in nodes if n in saved or n in selected]
+    print(tr("当前配置  ", "Profile  ") + info["profile"])
+    suggestion = sorted(saved) if saved and saved.issubset(nodes) else preferred
+    if (
+        not edit
+        and (len(suggestion) == 1 or len(nodes) == 1)
+        and not saved.difference(nodes)
+        and enrolled != []
+    ):
+        chosen = (suggestion or nodes)[0]
+        groups = selected.get(chosen, [])
+        if groups:
+            print(
+                tr(
+                    f"当前有 {len(groups)} 个组选择此节点  ",
+                    f"{len(groups)} groups currently use this node  ",
+                )
+                + ", ".join(groups[:4])
+                + (" …" if len(groups) > 4 else "")
+            )
+        return [chosen]
+    if enrolled == []:
+        print(tr("继续将把自动范围改为仅选中的节点。", "Replaces automatic enrollment."))
+    if saved.difference(nodes):
+        print(tr("部分原节点已不可用。", "Some previously enrolled nodes are unavailable."))
+    choices = preferred or nodes
+    while True:
+        for i, node in enumerate(choices, 1):
+            groups = ", ".join(selected.get(node, []))
+            print(
+                f" {i:>3}  {'✓' if node in saved else ' '} {node}"
+                + (f"  ← {groups}" if groups else "")
+            )
+        answer = input(
+            tr(
+                "选节点编号，可空格多选   ? 全部列表   ↵ 取消 > ",
+                "Pick numbers   ? List all   ↵ Cancel > ",
+            )
+        ).strip()
+        if not answer:
+            return []
+        if answer == "?":
+            choices = nodes
+            continue
+        parts = answer.replace(",", " ").split()
+        if parts and all(
+            v.isdecimal() and len(v) <= 8 and 1 <= int(v) <= len(choices) for v in parts
+        ):
+            return list(dict.fromkeys(choices[int(i) - 1] for i in parts))
+        print(tr("请输入列表中的编号。", "Invalid choice."))
+
+
+class LoginAgent:
+    """Independent macOS user jobs. Removing one host leaves others running."""
+
+    def __init__(self, host):
+        ident = hashlib.sha256(host.encode()).hexdigest()[:24]
+        self.label = f"org.mihoterm.share.{ident}"
+        self.domain = f"gui/{os.getuid()}"
+        self.host = host
+        library = Path.home() / "Library"
+        self.plist = library / "LaunchAgents" / (self.label + ".plist")
+        self.script = library / "Application Support" / "MihoTerm" / (self.label + ".py")
+
+    @classmethod
+    def hosts(cls):
+        folder = Path.home() / "Library" / "LaunchAgents"
+        result = []
+        for path in sorted(folder.glob("org.mihoterm.share.*.plist")):
+            with contextlib.suppress(*SETUP_ERRORS, IndexError):
+                host = plistlib.loads(path.read_bytes())["ProgramArguments"][2]
+                validate_hosts([host])
+                if cls(host).plist == path:
+                    result.append(host)
+        return result
+
+    def options(self):
+        argv = plistlib.loads(self.plist.read_bytes())["ProgramArguments"]
+        if argv[1:4] != [str(self.script), self.host, "--remote-bin"]:
+            raise ValueError("invalid MihoTerm agent")
+        return parse_args(argv[2:])
+
+    def launchctl(self, *arguments, check=True):
+        return subprocess.run(
+            ["/bin/launchctl", *arguments], check=check, capture_output=True, timeout=20
+        )
+
+    def install(self, args):
+        if self.plist.exists():
+            raise ValueError("this host already has a login agent")
+        argv = [sys.executable, str(self.script), self.host, "--remote-bin", args.remote_bin]
+        if args.interface:
+            argv += ["--interface", args.interface]
+        job = {"Label": self.label, "ProgramArguments": argv, "KeepAlive": True, "RunAtLoad": True}
+        for path in [self.script, self.plist]:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Write the job last. A failed bootstrap must not enable a future login.
+        with tempfile.TemporaryDirectory(dir=self.script.parent) as tmp:
+            script = Path(tmp) / "client.py"
+            script.write_bytes(Path(__file__).read_bytes())
+            script.chmod(0o600)
+            script.replace(self.script)
+        try:
+            with self.plist.open("xb") as f:
+                os.fchmod(f.fileno(), 0o600)
+                plistlib.dump(job, f)
+            self.launchctl("bootstrap", self.domain, str(self.plist))
+        except FileExistsError:
+            raise ValueError("a login agent already exists") from None
+        except BaseException:
+            self.plist.unlink(missing_ok=True)
+            self.script.unlink(missing_ok=True)
+            raise
+
+    def remove(self):
+        target = self.domain + "/" + self.label
+        if self.launchctl("print", target, check=False).returncode == 0:
+            self.launchctl("bootout", target)
+        self.plist.unlink(missing_ok=True)
+        self.script.unlink(missing_ok=True)
+
+
+def show_status(args, host, wait=False):
+    deadline = time.monotonic() + (15 if wait else 0)
+    while True:
+        status = remote(args, host, "status")
+        if not status.isprintable():
+            raise ValueError("invalid network status")
+        if "via desktop" in status:
+            print(f"[{host}] " + tr("已借用电脑网络", "Desktop active"), flush=True)
+            return
+        if time.monotonic() >= deadline:
+            print(f"[{host}] {status}", flush=True)
+            return
+        time.sleep(2)
+
+
+def setup_host(args, host):
+    print(f"\n▶ {host}")
+    agent = LoginAgent(host) if sys.platform == "darwin" else None
+    installed = agent and agent.plist.exists()
+    if installed:
+        action = input(
+            tr(
+                "1 查看状态   2 用服务器网络   3 用电脑网络   4 更换节点   5 移除后台共享   ↵ 返回 > ",
+                "1 Status   2 Server   3 Desktop   4 Change nodes   5 Remove login agent   ↵ Back > ",
+            )
+        ).strip()
+        if action == "5":
+            agent.remove()
+            print(
+                tr(
+                    "已移除此主机的后台共享。新连接将回退到服务器。",
+                    "Removed. New connections fall back to the server.",
+                )
+            )
+            return False
+        if action not in {"1", "2", "3", "4"}:
+            return False
+        args = agent.options()
+        physical_interface(host, args.interface)
+        if action in {"1", "2", "3"}:
+            if action != "1":
+                remote(args, host, "server" if action == "2" else "peer")
+                print(
+                    tr(
+                        "偏好已保存，稍后对新连接生效。",
+                        "Saved. Applies to new connections shortly.",
+                    )
+                )
+            else:
+                show_status(args, host)
+            return False
+    else:
+        physical_interface(host, args.interface)
+    info = json.loads(remote(args, host, "inspect"))
+    edit = bool(installed)
+    while True:
+        nodes = choose_nodes(info, edit)
+        if not nodes:
+            return False
+        print(tr("借网节点  ", "Share via  ") + ", ".join(nodes))
+        print(
+            tr(
+                "服务器保留规则和出口。使用这些节点的下载也会经过电脑，默认不限流量。",
+                "The server keeps its rules and exit. Downloads on these nodes use this computer. No cap.",
+            )
+        )
+        if set(info["enrolled"] or ()) != set(nodes):
+            print(tr("确认后会重载当前运行配置。", "Confirming reloads the active profile."))
+        if installed:
+            prompt = tr("1 应用", "1 Apply")
+        elif agent:
+            prompt = tr(
+                "1 立即共享并随登录启动   2 仅本次",
+                "1 Share now and at login   2 This session only",
+            )
+        else:
+            prompt = tr("2 开始共享", "2 Start sharing")
+        action = (
+            input(prompt + tr("   E 改选   ↵ 取消 > ", "   E Edit   ↵ Cancel > ")).strip().lower()
+        )
+        if action != "e":
+            break
+        edit = True
+    if action == "2" and not installed:
+        foreground = True
+    elif agent and action == "1":
+        foreground = False
+    else:
+        print(tr("已取消，未更改配置。", "Cancelled. No changes."))
+        return False
+    print(tr("正在配对…", "Pairing…"), flush=True)
+    remote(args, host, "pair", "--revision=" + info["revision"], *("--node=" + n for n in nodes))
+    if foreground:
+        return True
+    if not installed:
+        agent.install(args)
+        print(
+            tr(
+                "已开启后台共享。再次打开可管理或移除。",
+                "Login agent installed. Reopen to manage or remove.",
+            )
+        )
+    show_status(args, host, wait=True)
+    return False
+
+
+def setup(args):
+    print(tr("MihoTerm  ·  借用这台电脑的网络", "MihoTerm  ·  Network sharing"))
+    if not args.hosts:
+        saved = LoginAgent.hosts() if sys.platform == "darwin" else []
+        if saved:
+            print(tr("已设后台共享  ", "Background sharing  ") + "  ".join(saved))
+        args.hosts = input(
+            tr(
+                "输入 SSH 别名或 user@host，多台用空格分隔 > ",
+                "SSH aliases or user@host, separated by spaces > ",
+            )
+        ).split()
+    if not args.hosts:
+        return []
+    validate_hosts(args.hosts)
+    foreground = []
+    failed = False
+    for host in args.hosts:
+        try:
+            if setup_host(args, host):
+                foreground.append(host)
+        except SETUP_ERRORS as exc:
+            failed = True
+            log(f"[{host}] {exc or 'timeout'}")
+    if failed and not foreground:
+        raise ValueError(tr("部分主机未完成，请查看上方提示。", "Check the hosts above."))
+    return foreground
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("hosts", nargs="+", help="trusted SSH account or host alias")
+    p.add_argument(
+        "--setup", action="store_true", help="review, pair and connect from this computer"
+    )
+    p.add_argument("hosts", nargs="*", help="trusted SSH account or host alias")
     p.add_argument("--remote-bin", default="mihoterm", help="remote command or absolute path")
     p.add_argument("--interface", help="physical egress interface, defaults to the SSH interface")
     p.add_argument(
@@ -372,10 +713,13 @@ def parse_args(argv=None):
         "--once", action="store_true", help="exit instead of retrying an interrupted link"
     )
     args = p.parse_args(argv)
-    if len(args.hosts) != len(set(args.hosts)):
-        p.error("duplicate SSH host")
-    if not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", host) for host in args.hosts):
-        p.error("use a known SSH host alias or user@host")
+    if args.setup and (args.once or args.limit_mib is not None):
+        p.error("use --once or --limit-mib only with the foreground client")
+    if args.hosts or not args.setup:
+        try:
+            validate_hosts(args.hosts)
+        except ValueError as exc:
+            p.error(str(exc))
     if not re.fullmatch(r"[a-zA-Z0-9_./-]+", args.remote_bin):
         p.error("invalid remote path")
     if args.limit_mib is not None and args.limit_mib <= 0:
@@ -386,7 +730,13 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     try:
+        if args.setup:
+            args.hosts = setup(args)
+            if not args.hosts:
+                return
         asyncio.run(run(args))
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("Cancelled")
     except ERRORS as exc:
         sys.exit(f"share: {exc or 'timeout'}")
 

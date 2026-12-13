@@ -14,63 +14,70 @@ Use **m** to choose Rule, Global, or Direct. On an enrolled profile, use
 **n** to change how new connections reach the node. A desktop proxy's mode
 has no role in this decision. A DIRECT route stays on the server.
 
-## Try one node first
+## Pair from the computer
 
-Use a development build of MihoTerm with the tested Mihomo v1.19.29 on Linux.
-These examples use an existing profile called `work`, one upstream named
-`Edge`, and a direct SSH alias called `compute`.
+Start with a **running managed server** using this build and Mihomo v1.19.29.
+The original 0.1.3 lacks the pairing protocol. Use direct, trusted SSH with
+key or agent authentication. The same MihoTerm launcher and state must be
+available to non-interactive SSH commands. The computer needs Python 3.8+
+and OpenSSH. No desktop proxy or MihoTerm server binary is required there.
 
-1. Check that the server launcher supports this feature and sees the
-   intended profile. Inspect the node's membership before enrolling it.
+1. On macOS, double-click `MihoTerm.command` next to `mihoterm-share`. On
+   macOS or Linux, the equivalent terminal command is
+   `python3 mihoterm-share --setup`. Both files live in `packaging/` in source.
+2. Enter a trusted SSH alias or `user@host`. Separate multiple hosts with
+   spaces. The wizard reads the current profile name, eligible node names,
+   groups using those nodes and any previous enrollment over SSH.
+3. Review the suggested node or choose by number. Press **E** to edit
+   and **?** in the picker to list every eligible node. The wizard saves
+   only explicit names. A shared node applies across every group using it.
+   Downloads on that node will also pass through the computer. Use a separate
+   node or DIRECT for bulk transfers.
+4. On macOS, choose **1** to share immediately and at login. Choose **2**
+   on either platform for a foreground session. Enter cancels before applying.
+   The client checks the path here on the computer. Wait for **Desktop active**.
+   Applications keep using the server's existing managed proxy.
 
-   ```sh
-   mihoterm network --help
-   mihoterm profile list
-   mihoterm network plan --profile work --node Edge
-   ```
+The initial confirmation or a changed scope reloads the running configuration
+with the existing listeners and selector choices. It does not stop the managed
+core. An unchanged scope skips the reload. If the profile, process or policy
+has changed since inspection, review it again. The wizard will not install or
+upgrade a server, start a stopped profile or replace another profile's policy.
 
-   This command reads the profile without enrolling it. A node participates
-   in every group that selects it. **A download through Edge also travels via the computer.**
-   Give bulk traffic its own node or DIRECT rule to keep it off the desktop.
-   Repeat `--node` to add nodes. Omit it to include every compatible static
-   node, including new ones on later profile updates.
+Each macOS login job is independent. Open the launcher with the same host
+to inspect status, select server or desktop, edit the scope, or remove the
+job even when offline. Removing the job can interrupt its current transfers.
+The server retains its scope and falls back for new connections. It can
+still be used by a future client. The private script copy lives under
+`~/Library/Application Support/MihoTerm` and its per-user
+[LaunchAgent](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
+under `~/Library/LaunchAgents`. SSH authentication must work in the login
+environment. Remove and re-add a job to update its copy or interpreter.
 
-2. Enroll once while the managed proxy is stopped. If it is running, schedule
-   a maintenance window before using `mihoterm stop`. A stop breaks open
-   streams. Enrolling another profile replaces the previous enrollment.
-   For a service-managed instance, use its service manager to stop and
-   start it around the enrollment instead.
+For a nonstandard remote launcher, supply its absolute path on the computer.
 
-   ```sh
-   mihoterm network peer --profile work --node Edge
-   mihoterm start work
-   mihoterm network status
-   ```
+```sh
+python3 mihoterm-share --setup compute gpu02 --remote-bin /opt/mihoterm/bin/mihoterm
+```
 
-   You can start with the desktop offline. The server uses its own network
-   until a paired computer is ready. The application keeps using the same
-   managed proxy. It needs no SSH settings or desktop proxy address.
+## Manual enrollment for administrators
 
-3. On macOS or Linux, run the companion from the same source revision.
-   Use Python 3.8+, OpenSSH, a verified host key, and an SSH key or agent.
-   If you already have `mihoterm-share`, skip the first command. Otherwise
-   export the companion from the installed server binary once.
+Skip this section if you used the wizard. To preconfigure a stopped
+profile, check group membership and enroll an explicit node.
 
-   ```sh
-   ssh compute 'mihoterm network client' > mihoterm-share
-   python3 mihoterm-share compute
-   ```
+```sh
+mihoterm network plan --profile work --node Edge
+mihoterm network peer --profile work --node Edge
+mihoterm start work
+```
 
-   Check the file before executing anything retrieved over SSH. For a
-   non-interactive shell without MihoTerm on PATH, use the absolute path to
-   the same server launcher in both the export and `--remote-bin`. It must
-   resolve the same state directory as the running server.
+Repeat `--node` to add nodes. Omitting it from manual enrollment includes
+every compatible static node, including new nodes on later updates. A new
+profile enrollment replaces the previous one. Use the original service
+manager for a service-managed instance. Stopping a proxy interrupts streams.
+For a standalone copy of the desktop helper, export `mihoterm network client`
+from a trusted server running the matching revision.
 
-4. Check `mihoterm network status` on the server. Wait for
-   `via desktop` before opening a new test connection. The link can be ready
-   while an explicit server preference or a retry delay is still in effect.
-   The status describes eligible new upstream connections. It does not show
-   which path a specific existing stream took.
 
 ## Daily controls
 
@@ -81,8 +88,8 @@ These examples use an existing profile called `work`, one upstream named
 | Inspect preference, link, and actual path | `mihoterm network status` |
 
 These controls retain the enrolled node set and the managed mixed port. The
-preference persists across restarts. To remove the feature completely, stop
-the desktop client with Ctrl-C, stop the managed proxy during maintenance,
+preference persists across restarts. To remove the feature completely, remove the login job or stop the foreground client with Ctrl-C,
+stop the managed proxy during maintenance,
 run `mihoterm network disable`, and start the profile again.
 
 One desktop can serve multiple independently enrolled servers.
@@ -91,7 +98,7 @@ One desktop can serve multiple independently enrolled servers.
 python3 mihoterm-share compute gpu02
 ```
 
-The client stays in the foreground and retries SSH failures with bounded
+This invocation stays in the foreground and retries SSH failures with bounded
 backoff. Use `--once` to exit after a failed session. Only one computer can
 hold a lease on each server account's state directory.
 
@@ -155,5 +162,4 @@ pool cannot capture new requests.
 
 Use `network plan` after changing a subscription. An explicitly named node
 that disappears does not expand enrollment to other nodes. Server-side TUN
-and external-controller attach mode cannot use this feature. Windows desktop
-support and unattended startup are outside this preview.
+and external-controller attach mode cannot use this feature. The Linux client runs in the foreground. Windows is not supported.

@@ -54,7 +54,9 @@ See [Keyboard and CLI usage](docs/usage.md) for the full controls, or
 [recovery and upgrades](docs/reconnect-update.md) for long-running sessions.
 
 The development build also supports [borrowing a desktop network](docs/network.md)
-over SSH. Mihomo on the server keeps choosing the proxy node.
+over SSH. On the computer, open `packaging/MihoTerm.command` (macOS) or run
+`python3 packaging/mihoterm-share --setup` (macOS or Linux). The running
+server keeps choosing the proxy node.
 
 ## Development
 
