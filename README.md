@@ -10,6 +10,7 @@
   </p>
   <p>
     <a href="#quick-start">Quick Start</a> ·
+    <a href="docs/getting-started.zh-CN.md">中文上手指南</a> ·
     <a href="docs/README.md">Documentation</a> ·
     <a href="CHANGELOG.md">Changelog</a>
   </p>
@@ -21,6 +22,10 @@ its own background [Mihomo](https://github.com/MetaCubeX/mihomo) instance or
 attach to one you already maintain.
 
 ## Quick Start
+
+**Looking for desktop sharing?** The original v0.1.3 release does not
+include pairing. Follow [the preview guide](docs/network.md) or the
+[中文上手指南](docs/getting-started.zh-CN.md) for a fresh server.
 
 Download the Linux x86-64 archive and `SHA256SUMS` from
 [GitHub Releases](https://github.com/wxndong/mihoterm/releases/latest).
@@ -53,10 +58,18 @@ Using a local YAML file? [Import it as a profile](docs/profiles.md#sources).
 See [Keyboard and CLI usage](docs/usage.md) for the full controls, or
 [recovery and upgrades](docs/reconnect-update.md) for long-running sessions.
 
-The development build also supports [borrowing a desktop network](docs/network.md)
-over SSH. On the computer, open `packaging/MihoTerm.command` (macOS) or run
-`python3 packaging/mihoterm-share --setup` (macOS or Linux). The running
-server keeps choosing the proxy node.
+## Borrow a computer’s network (preview)
+
+If a server keeps losing its connection to a proxy node that your laptop
+can reach reliably, [pair them over SSH](docs/network.md). The server
+keeps its subscription, rules and node choices. When the laptop goes
+offline, new connections use the server’s network again.
+
+With the preview running on the server, open `MihoTerm.command` on macOS
+or run `python3 mihoterm-share --setup` on macOS or Linux from the desktop
+bundle. Enter an SSH host and review the suggested nodes. **Downloads on
+those nodes also use the computer.** Other nodes and DIRECT stay on the
+server.
 
 ## Development
 

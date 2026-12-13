@@ -9,10 +9,18 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- [Desktop network lending](docs/network.md) for managed profiles. Use `n` to
-  switch how Mihomo reaches selected TCP nodes. The desktop client supports
-  several SSH hosts, automatic recovery, and per-host upload and download
-  counters. Transfers are unlimited unless a hard cap is explicitly requested.
+- [Pair a running server from your computer](docs/network.md) over SSH.
+  Pick the proxy nodes that should use the computer’s network. The server
+  keeps its rules and node choices. Direct traffic and other nodes keep
+  their usual paths. Changing the shared nodes reloads the active profile
+  without stopping the proxy.
+- Manage several servers from one computer. On macOS, choose which
+  connections to start at login. The Linux client runs in the foreground.
+- Switch networks with `n` without changing Rule, Global or Direct mode.
+  If the computer goes offline, new connections fall back to the server
+  and switch back after recovery. Interrupted streams must reconnect.
+- See upload and download totals per server on foreground exit. Transfers
+  have no default cap. Downloads on a shared node use the computer too.
 
 ### Fixed
 

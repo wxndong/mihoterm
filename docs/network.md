@@ -14,6 +14,31 @@ Use **m** to choose Rule, Global, or Direct. On an enrolled profile, use
 **n** to change how new connections reach the node. A desktop proxy's mode
 has no role in this decision. A DIRECT route stays on the server.
 
+## First time on the server?
+
+The Linux x86-64 preview ZIP runs directly from its extracted directory.
+The separate release installer in the main README does not apply to this ZIP.
+For Chinese instructions, see the [中文上手指南](getting-started.zh-CN.md).
+
+```sh
+unzip MihoTerm-Network-Preview.zip
+cd MihoTerm-Network
+sha256sum -c SHA256SUMS
+realpath ./mihoterm
+```
+
+Check that verification passed and save the printed path. Start
+`./mihoterm` in an interactive terminal and paste your HTTPS subscription
+at the hidden prompt. For a [local YAML profile](profiles.md#sources),
+use `./mihoterm profile add work --file /path/to/profile.yaml` followed
+by `./mihoterm run work` instead. Choose a node and press **q** to leave
+the proxy running. Check `./mihoterm status`.
+
+Only applications using the managed proxy can borrow the computer's
+network. To try one command, run
+`./mihoterm exec -- curl -I https://example.com` on the server.
+You can stop here if you only need a server proxy.
+
 ## Pair from the computer
 
 Start with a **running managed server** using this build and Mihomo v1.19.29.
@@ -22,7 +47,16 @@ key or agent authentication. The same MihoTerm launcher and state must be
 available to non-interactive SSH commands. The computer needs Python 3.8+
 and OpenSSH. No desktop proxy or MihoTerm server binary is required there.
 
-1. On macOS, double-click `MihoTerm.command` next to `mihoterm-share`. On
+If you just extracted the ZIP, open the desktop bundle on your computer.
+Run the following command with the server path you saved, then skip to
+step 2. Use the original launcher path for a custom setup.
+
+```sh
+python3 mihoterm-share --setup --remote-bin /home/alex/MihoTerm-Network/mihoterm
+```
+
+1. If SSH can run `mihoterm` by name, double-click `MihoTerm.command`
+   next to `mihoterm-share` on macOS. On
    macOS or Linux, the equivalent terminal command is
    `python3 mihoterm-share --setup`. Both files live in `packaging/` in source.
 2. Enter a trusted SSH alias or `user@host`. Separate multiple hosts with
@@ -54,12 +88,6 @@ still be used by a future client. The private script copy lives under
 under `~/Library/LaunchAgents`. SSH authentication must work in the login
 environment. Remove and re-add a job to update its copy or interpreter.
 
-For a nonstandard remote launcher, supply its absolute path on the computer.
-
-```sh
-python3 mihoterm-share --setup compute gpu02 --remote-bin /opt/mihoterm/bin/mihoterm
-```
-
 ## Manual enrollment for administrators
 
 Skip this section if you used the wizard. To preconfigure a stopped
@@ -78,7 +106,6 @@ manager for a service-managed instance. Stopping a proxy interrupts streams.
 For a standalone copy of the desktop helper, export `mihoterm network client`
 from a trusted server running the matching revision.
 
-
 ## Daily controls
 
 | Action | Server command |
@@ -88,9 +115,10 @@ from a trusted server running the matching revision.
 | Inspect preference, link, and actual path | `mihoterm network status` |
 
 These controls retain the enrolled node set and the managed mixed port. The
-preference persists across restarts. To remove the feature completely, remove the login job or stop the foreground client with Ctrl-C,
-stop the managed proxy during maintenance,
-run `mihoterm network disable`, and start the profile again.
+preference persists across restarts. To remove the feature completely,
+remove the login job or stop the foreground client with Ctrl-C. During
+maintenance, stop the managed proxy, run `mihoterm network disable` and
+start the profile again.
 
 One desktop can serve multiple independently enrolled servers.
 
@@ -162,4 +190,5 @@ pool cannot capture new requests.
 
 Use `network plan` after changing a subscription. An explicitly named node
 that disappears does not expand enrollment to other nodes. Server-side TUN
-and external-controller attach mode cannot use this feature. The Linux client runs in the foreground. Windows is not supported.
+and external-controller attach mode cannot use this feature. The Linux
+client runs in the foreground. Windows is not supported.
