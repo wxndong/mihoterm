@@ -62,6 +62,17 @@ async fn run_until_signal(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
 
+    // A confirmed live reload has a bounded apply/rollback sequence. Do not
+    // cancel it halfway through when the initiating SSH session goes away.
+    if matches!(
+        &cli.command,
+        Some(Command::Network {
+            command: NetworkCommand::Pair { .. }
+        })
+    ) {
+        let _hangup = signal(SignalKind::hangup())?;
+        return run(cli).await;
+    }
     tokio::select! {
         result = run(cli) => result,
         _ = interrupt.recv() => Ok(()),
@@ -845,6 +856,17 @@ async fn run_network(
         NetworkCommand::Plan { profile, nodes } => {
             let (scope, path) = enroll(profile, nodes)?;
             println!("{}", peer::preview(&scope, &path)?);
+        }
+        NetworkCommand::Inspect => {
+            let store = ProfileStore::new(paths.profiles_dir())?;
+            let session = manager.active()?.ok_or(RuntimeError::SessionNotRunning)?;
+            let path = store.profile_path(session.profile())?;
+            let info = peer::inspect(root, &session, &path).await?;
+            println!("{}", serde_json::to_string(&info)?);
+        }
+        NetworkCommand::Pair { revision, nodes } => {
+            let store = ProfileStore::new(paths.profiles_dir())?;
+            manager.pair(&store, &revision, nodes).await?;
         }
         NetworkCommand::Server => {
             manager.select_network(Preference::Server)?;

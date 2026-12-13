@@ -62,13 +62,36 @@ impl Bridge {
         replace_private(&dir.join(KEY_FILE), &body)
     }
 
-    pub async fn supervise(self, client: ApiClient, runtime: PathBuf) {
+    // A disabled session has no adapter, credentials or listening port. Only
+    // the owner of the managed core may create and retain the live endpoint.
+    pub async fn supervise(
+        initial: Option<Self>,
+        root: &Path,
+        client: ApiClient,
+        runtime: PathBuf,
+    ) {
+        let bridge = if let Some(bridge) = initial {
+            bridge
+        } else {
+            loop {
+                tokio::time::sleep(CHECK_INTERVAL).await;
+                if let Ok(Some(bridge)) = Self::prepare(root).await
+                    && bridge.persist(&runtime).is_ok()
+                {
+                    break bridge;
+                }
+            }
+        };
+        bridge.run(client, &runtime).await;
+    }
+
+    async fn run(self, client: ApiClient, runtime: &Path) {
         let (state, receiver) = watch::channel(Plan::default());
         let (failed, failures) = mpsc::channel(1);
         // A blocked heartbeat or controller query cannot block new TCP accepts.
         tokio::select! {
-            () = self.monitor(&runtime, state, failures) => (),
-            () = self.serve(&client, receiver, failed, &runtime) => (),
+            () = self.monitor(runtime, state, failures) => (),
+            () = self.serve(&client, receiver, failed, runtime) => (),
         }
     }
 

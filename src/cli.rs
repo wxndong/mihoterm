@@ -337,6 +337,15 @@ pub enum NetworkCommand {
     Client,
     /// Report the link and current first hop separately.
     Status,
+    /// Print the active profile's eligible node names and current groups as JSON.
+    Inspect,
+    #[command(hide = true)]
+    Pair {
+        #[arg(long)]
+        revision: String,
+        #[arg(long = "node", required = true)]
+        nodes: Vec<String>,
+    },
     #[command(hide = true)]
     Directory,
     #[command(hide = true)]

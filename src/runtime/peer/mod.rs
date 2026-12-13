@@ -2,6 +2,7 @@
 //! The companion receives a numeric endpoint and the node protocol's bytes.
 //! It does not receive the subscription or act as the application's proxy.
 mod config;
+mod enrollment;
 mod link;
 mod projection;
 mod supervisor;
@@ -11,6 +12,8 @@ use super::{RuntimeError as Error, process::read_private_profile};
 use crate::mihomo::ApiClient;
 use config::ADAPTER;
 pub use config::{Preference, Settings, TRANSPORT};
+pub use enrollment::inspect;
+pub(super) use enrollment::wait_for_endpoint;
 pub use link::{attach, socket_dir};
 use projection::Endpoint;
 use secrecy::SecretString;
@@ -137,10 +140,16 @@ fn plan(
     settings: &Settings,
     profile: &Path,
 ) -> Result<(BTreeSet<String>, yaml_serde::Value), Error> {
+    plan_bytes(settings, &read_private_profile(profile)?)
+}
+
+fn plan_bytes(
+    settings: &Settings,
+    bytes: &[u8],
+) -> Result<(BTreeSet<String>, yaml_serde::Value), Error> {
     settings.validate()?;
-    let bytes = read_private_profile(profile)?;
     let doc: yaml_serde::Value =
-        yaml_serde::from_slice(&bytes).map_err(|_| Error::InvalidProfile)?;
+        yaml_serde::from_slice(bytes).map_err(|_| Error::InvalidProfile)?;
     let targets = settings.targets(&doc);
     if targets.is_empty() || settings.nodes.iter().any(|node| !targets.contains(node)) {
         return Err(Error::PeerSettings);

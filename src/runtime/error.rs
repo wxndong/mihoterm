@@ -4,6 +4,9 @@ use thiserror::Error;
 // raw core output, profile contents and credentials out of this type.
 #[derive(Debug, Error, serde::Serialize, serde::Deserialize)]
 pub enum RuntimeError {
+    #[error("the active session or profile changed. Review the pairing again")]
+    PeerChanged,
+
     #[error("invalid network scope. Select supported TCP nodes without a chained dialer")]
     PeerSettings,
 

@@ -268,12 +268,38 @@ def test_peer(base, binary, core):
         policy.chmod(0o600)
         run("network", "attach", "../not-a-socket", ok=False)
         assert Path(run("network", "directory").strip()) == state.resolve()
+        run("network", "disable")
         run("start", "demo", "--mihomo", str(core))
         stack.callback(run, "stop")
         rec = record()
-        run("network", "disable", ok=False)
         run("select", "--group", "GLOBAL", "--proxy", "Work")
         api("/configs", {"mode": "rule"})
+        inspect = json.loads(run("network", "inspect"))
+        assert inspect["nodes"] == ["One", "Two"] and "GLOBAL" in inspect["selected"]["One"]
+        assert inspect["enrolled"] is None
+        assert rec["controller_secret"] not in json.dumps(inspect)
+        assert "127.0.0.1" not in json.dumps(inspect)
+        pair = ("network", "pair", "--revision", inspect["revision"])
+        run(*pair, ok=False)
+        run(*pair, "--node", "missing", ok=False)
+        assert not policy.exists()
+        with stream() as existing:
+            ping(existing, b"server")
+            run(*pair, "--node", "One")
+            ping(existing, b"server")
+        assert record() == rec and api("/configs")["mode"] == "rule"
+        assert api("/proxies")["proxies"]["GLOBAL"]["now"] == "Work"
+        run(*pair, "--node", "Two", ok=False)
+        second = json.loads(run("network", "inspect"))
+        assert second["enrolled"] == ["One"]
+        runtime_file = Path(rec["runtime_dir"]) / "runtime.yaml"
+        inode = runtime_file.stat().st_ino
+        run("network", "pair", "--revision", second["revision"], "--node=One")
+        assert runtime_file.stat().st_ino == inode
+        print(
+            "ok - live enrollment preserves the stream, session and choices, stale review refused"
+        )
+        run("network", "disable", ok=False)
         run("select", "--group", link, "--proxy", "MihoTerm.Adapter", ok=False)
         wait_for(lambda: chose("server"))
         groups = api("/proxies")["proxies"]

@@ -216,26 +216,15 @@ impl SessionManager {
             ),
         };
         validate_record(&self.root, &record)?;
-        let transport = runtime
-            .peer
-            .take()
-            .map(|peer| {
-                runtime
-                    .api_client(Duration::from_secs(2))
-                    .map(|api| (peer, api))
-            })
-            .transpose()?;
+        let bridge = runtime.peer.take();
+        let api = runtime.api_client(Duration::from_secs(2))?;
+        let dir = runtime.runtime_directory().to_path_buf();
         write_record(&self.root, &record)?;
         drop(lock);
 
-        let supervision_result = if let Some((peer, api)) = transport {
-            let dir = runtime.runtime_directory().to_path_buf();
-            tokio::select! {
-                result = self.supervision_loop(&mut runtime, &mut record) => result,
-                () = peer.supervise(api, dir) => Err(RuntimeError::PeerUnavailable),
-            }
-        } else {
-            self.supervision_loop(&mut runtime, &mut record).await
+        let supervision_result = tokio::select! {
+            result = self.supervision_loop(&mut runtime, &mut record) => result,
+            () = super::peer::Bridge::supervise(bridge, &self.state_root, api, dir) => Err(RuntimeError::PeerUnavailable),
         };
         let stop_result = runtime.stop();
         let cleanup_result = self.remove_owned_session(&record);
@@ -782,16 +771,71 @@ impl SessionManager {
         Ok((session, outcome))
     }
 
+    /// Enroll only the named leaves that the desktop reviewed. Hold the same
+    /// lock as a profile switch through the reload and any policy rollback.
+    pub async fn pair(
+        &self,
+        store: &ProfileStore,
+        revision: &str,
+        nodes: Vec<String>,
+    ) -> Result<(), RuntimeError> {
+        use super::peer;
+        let _lock = try_acquire_lock(&self.root)?;
+        let session = self
+            .active_locked()?
+            .ok_or(RuntimeError::SessionNotRunning)?;
+        let profile = session.profile().to_owned();
+        let path = store
+            .profile_path(&profile)
+            .map_err(|_| RuntimeError::InvalidProfile)?;
+        let review = peer::inspect(&self.state_root, &session, &path).await?;
+        let desired = self
+            .desired
+            .load()
+            .map_err(|_| RuntimeError::PersistentState)?;
+        let reload = review.apply(
+            &self.state_root,
+            revision,
+            desired.profile_sha256.as_deref(),
+            nodes,
+        )?;
+        let apply = async {
+            peer::wait_for_endpoint(&session.record.runtime_dir).await?;
+            if reload {
+                self.reload_locked(session, &profile, &path, Some(&review.live))
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if apply.is_err() {
+            review
+                .restore(&self.state_root)
+                .map_err(|_| RuntimeError::SessionSwitchRollback)?;
+        }
+        apply
+    }
+
     pub async fn switch_profile(
         &self,
         profile: &str,
         profile_path: &Path,
     ) -> Result<ManagedSession, RuntimeError> {
         let _lock = try_acquire_lock(&self.root)?;
-        let mut session = self
+        let session = self
             .active_locked()?
             .ok_or(RuntimeError::SessionNotRunning)?;
+        self.reload_locked(session, profile, profile_path, None)
+            .await
+    }
 
+    async fn reload_locked(
+        &self,
+        mut session: ManagedSession,
+        profile: &str,
+        profile_path: &Path,
+        live: Option<&ProxiesResponse>,
+    ) -> Result<ManagedSession, RuntimeError> {
         let client = session.api_client(Duration::from_secs(15))?;
         let mode = client
             .configuration()
@@ -824,10 +868,22 @@ impl SessionManager {
         let previous_text =
             std::str::from_utf8(&previous).map_err(|_| RuntimeError::InvalidSession)?;
         let previous_record = record.clone();
-        let desired_before = self
+        let mut desired_before = self
             .desired
             .load()
             .map_err(|_| RuntimeError::PersistentState)?;
+        if let Some(live) = live {
+            // A direct controller change may be newer than saved TUI choices.
+            desired_before.selections = live
+                .proxies
+                .iter()
+                .filter(|(name, p)| {
+                    name.as_str() != super::peer::TRANSPORT
+                        && p.kind.eq_ignore_ascii_case("selector")
+                })
+                .filter_map(|(name, p)| p.now.clone().map(|choice| (name.clone(), choice)))
+                .collect();
+        }
         let dns_reservation = super::dns::reserve_new_listener(next.as_bytes(), Some(&previous))?;
         drop(dns_reservation);
         if client
@@ -844,6 +900,25 @@ impl SessionManager {
             } else {
                 Err(RuntimeError::SessionSwitchRollback)
             };
+        }
+        if live.is_some()
+            && restore_selections_reliably(&client, &desired_before)
+                .await
+                .is_err()
+        {
+            let result = rollback_switch(
+                &self.root,
+                &client,
+                &runtime_config,
+                &previous,
+                &previous_record,
+                RuntimeError::SessionReload,
+            )
+            .await;
+            restore_selections_reliably(&client, &desired_before)
+                .await
+                .map_err(|_| RuntimeError::SessionSwitchRollback)?;
+            return result;
         }
         if replace_private(&runtime_config, next.as_bytes()).is_err() {
             return rollback_switch(
@@ -881,7 +956,7 @@ impl SessionManager {
             )
             .await;
         }
-        if desired_before.active_profile.as_deref() == Some(profile) {
+        if live.is_none() && desired_before.active_profile.as_deref() == Some(profile) {
             let _ = restore_selections_reliably(&client, &desired_before).await;
         }
 
