@@ -28,7 +28,7 @@ Choose the archive that matches `uname -m`:
 Verify and extract the downloaded archive:
 
 ```console
-$ sha256sum -c SHA256SUMS
+$ sha256sum --ignore-missing -c SHA256SUMS
 $ tar -xzf mihoterm-vVERSION-linux-ARCH.tar.gz
 $ cd mihoterm-vVERSION-linux-ARCH
 ```

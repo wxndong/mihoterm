@@ -29,6 +29,7 @@ executable and core extracted from that exact archive with:
 - `tests/integration/test-subscription.py`;
 - `tests/integration/test-managed-dns.py` (provider DNS, self-references, and safe hot reload);
 - `tests/integration/test-managed-hosts-dns.py` (host aliases, restart, and occupied listener ports);
+- `tests/integration/test-peer.py` (repeat with `--legacy-binary` for in-place pairing);
 - `tests/integration/test-resilience.py`;
 - `tests/integration/test-managed-recovery.py` (also pass `--legacy-binary` when validating
   a staged upgrade from a supported older release).

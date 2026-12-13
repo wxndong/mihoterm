@@ -26,9 +26,9 @@ cargo audit
 ./scripts/ci-local.sh
 ./scripts/build-portable.sh "$target"
 archive="$(./scripts/package-portable.sh "$target")"
-first_sha256="$(sha256sum "$archive" | awk '{ print $1 }')"
+first_sha256="$(cat "$project_dir/dist/SHA256SUMS")"
 archive="$(./scripts/package-portable.sh "$target")"
-second_sha256="$(sha256sum "$archive" | awk '{ print $1 }')"
+second_sha256="$(cat "$project_dir/dist/SHA256SUMS")"
 
 if [[ "$first_sha256" != "$second_sha256" ]]; then
   echo "portable archive is not reproducible" >&2

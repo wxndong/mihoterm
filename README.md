@@ -22,9 +22,6 @@ attach to one you already maintain.
 
 ## Quick Start
 
-For [desktop sharing](docs/network.md), use the preview build. The
-original v0.1.3 release does not include pairing.
-
 Download the Linux x86-64 archive and `SHA256SUMS` from
 [GitHub Releases](https://github.com/wxndong/mihoterm/releases/latest).
 Verify the checksum, extract the archive, and run these commands from the
@@ -48,6 +45,7 @@ Using a local YAML file? [Import it as a profile](docs/profiles.md#sources).
 | Action | Key or command |
 | --- | --- |
 | Choose a proxy and confirm the switch | `Enter` |
+| Switch between server and desktop networking after pairing | `n` |
 | Inspect connections and throughput | `c` |
 | Manage profiles and update subscriptions | `s` |
 | Run a command through the managed proxy | `mihoterm exec -- curl https://example.com` |
@@ -56,8 +54,9 @@ Using a local YAML file? [Import it as a profile](docs/profiles.md#sources).
 See [Keyboard and CLI usage](docs/usage.md) for the full controls, or
 [recovery and upgrades](docs/reconnect-update.md) for long-running sessions.
 
-## Desktop sharing (preview)
+## Desktop sharing
 
+Download the desktop ZIP from the same release.
 [Pair a Mac, Linux PC or Windows PC](docs/network.md) to help a Linux
 server reach selected proxy nodes over SSH. The server keeps its rules and
 automatically falls back when the computer disconnects. Windows support is

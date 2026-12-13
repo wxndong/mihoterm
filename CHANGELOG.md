@@ -7,6 +7,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - [Share a computer’s network](docs/network.md) with multiple Linux
@@ -14,12 +16,17 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   macOS can also start sharing at login.
 - Press `n` to switch networks without changing proxy mode. New connections
   fall back to the server if the computer disconnects.
+- Run `mihoterm network watch` to pair a running v0.1.3 session without restarting it.
 - See upload and download totals per server. No data cap applies by default.
 
 ### Fixed
 
 - Report the specific supervisor error when a background start fails, including
   an occupied required DNS listener. Raw core logs stay private.
+
+### Security
+
+- Update `serde_json` and `url` to address four RustSec advisories.
 
 ## [0.1.3] - 2026-11-22
 
@@ -337,7 +344,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Request Mihomo-compatible YAML from subscription services that select their
   response format from the client identifier.
 
-[Unreleased]: https://github.com/wxndong/mihoterm/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/wxndong/mihoterm/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/wxndong/mihoterm/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/wxndong/mihoterm/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/wxndong/mihoterm/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/wxndong/mihoterm/compare/v0.1.0...v0.1.1

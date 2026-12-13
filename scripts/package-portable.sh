@@ -184,9 +184,11 @@ tar \
   "$bundle_name" |
   gzip -n >"$archive"
 
+desktop="mihoterm-v${crate_version}-desktop.zip"
+python3 "$project_dir/scripts/package-desktop.py" "$dist_dir/$desktop"
 (
   cd "$dist_dir"
-  sha256sum mihoterm-v"${crate_version}"-linux-*.tar.gz | sort -k2 >SHA256SUMS
+  sha256sum mihoterm-v"${crate_version}"-linux-*.tar.gz "$desktop" | sort -k2 >SHA256SUMS
 )
 
 printf '%s\n' "$archive"

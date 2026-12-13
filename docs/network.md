@@ -6,22 +6,27 @@ the server. Only apps using the managed proxy are affected.
 
 ## Server
 
-Already running a managed build with `mihoterm network inspect`? Skip to
-the computer. The original v0.1.3, server TUN and external controllers
-do not support pairing.
+Already running MihoTerm v0.2 or later in managed mode? Skip to the
+computer. Server TUN and external controllers do not support pairing.
 
-For a fresh Linux x86-64 preview, extract the ZIP and run these commands
-in its directory. Save the printed path, enter your subscription when
-prompted, then press **q** to leave the proxy running.
+For a new Linux x86-64 server, extract the Linux archive from
+[GitHub Releases](https://github.com/wxndong/mihoterm/releases/latest).
+Run these commands inside it, enter your subscription and press **q**.
 
 ```sh
-sha256sum -c SHA256SUMS
-realpath ./mihoterm
-./mihoterm
+./install.sh
+exec "$SHELL" -l
+mihoterm
 ```
+
+To keep a v0.1.3 session running during an upgrade, use
+`./install.sh --defer-runtime-restart`. Run `mihoterm network watch`
+under a service manager with restart on failure until the old supervisor
+exits. The next supervisor handles sharing itself.
 
 ## Computer
 
+Extract the desktop ZIP from the same release.
 Use OpenSSH with a verified host key and key-based login. Connect directly
 over Ethernet or Wi-Fi. Other programs running as the same server user can
 use the connection, so pair only trusted accounts.
@@ -37,7 +42,7 @@ If SSH cannot find `mihoterm`, pass `--remote-bin` with the server path.
 Use `py -3` in place of `python3` on Windows.
 
 ```sh
-python3 mihoterm-share --setup --remote-bin /home/alex/MihoTerm-Network/mihoterm
+python3 mihoterm-share --setup --remote-bin /home/alex/.local/bin/mihoterm
 ```
 
 1. Enter one or more SSH hosts, separated by spaces.
