@@ -33,6 +33,8 @@ pub struct Settings {
     pub(super) profile: String,
     pub(super) nodes: BTreeSet<String>,
     pub(super) preference: Preference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) guard: Option<super::IdleGuard>,
 }
 
 impl Settings {
@@ -41,10 +43,14 @@ impl Settings {
             profile,
             nodes: nodes.into_iter().collect(),
             preference: Preference::Peer,
+            guard: None,
         }
     }
 
     pub(super) fn validate(&self) -> Result<(), Error> {
+        if let Some(guard) = &self.guard {
+            guard.validate()?;
+        }
         crate::profile::validate_id(&self.profile).map_err(|_| Error::PeerSettings)?;
         if self
             .nodes

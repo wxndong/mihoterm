@@ -189,6 +189,15 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
 
 class PlatformTests(unittest.IsolatedAsyncioTestCase):
+    def test_keepalive_is_per_socket_and_tolerates_unsupported_options(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as upstream:
+            share.keepalive(upstream)
+            self.assertTrue(upstream.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+        sock = MagicMock()
+        sock.setsockopt.side_effect = OSError("unsupported")
+        share.keepalive(sock)
+        sock.setsockopt.assert_any_call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
     def test_windows_route_uses_one_physical_adapter(self):
         options = ["hostname 192.0.2.1\n", "9\r\n"]
         requested = "Ethernet 2"

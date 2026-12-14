@@ -192,6 +192,22 @@ async def bind_interface(sock, address, port, interface):
         raise ValueError("unsupported interface binding")
 
 
+def keepalive(sock):
+    """Probe only this physical TCP socket, even when SSH itself is healthy."""
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    # A reachable idle socket answers probes without application traffic.
+    idle = getattr(socket, "TCP_KEEPIDLE", getattr(socket, "TCP_KEEPALIVE", None))
+    for option, value in (
+        (idle, 60),
+        (getattr(socket, "TCP_KEEPINTVL", None), 10),
+        (getattr(socket, "TCP_KEEPCNT", None), 3),
+    ):
+        if option is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+
 async def physical_connect(address, port, interface):
     # Numeric public addresses only. No environment proxy or desktop DNS.
     family = socket.AF_INET if address.version == 4 else socket.AF_INET6
@@ -200,6 +216,7 @@ async def physical_connect(address, port, interface):
         sock.setblocking(False)
         await bind_interface(sock, address, port, interface)
         await asyncio.get_running_loop().sock_connect(sock, (str(address), port))
+        keepalive(sock)
         return await asyncio.open_connection(sock=sock)
     except BaseException:
         sock.close()
@@ -349,17 +366,17 @@ async def windows_connection(host):
     """Use the server's private Unix socket without a local listener on Windows."""
     ssh = load_asyncssh()
     user, _, name = host.rpartition("@")
-    options = dict(
-        tunnel=None,
-        proxy_command=None,
-        agent_forwarding=False,
-        password_auth=False,
-        kbdint_auth=False,
-        connect_timeout=10,
-        keepalive_interval=15,
-        keepalive_count_max=3,
-        known_hosts=str(Path.home() / ".ssh" / "known_hosts"),
-    )
+    options = {
+        "tunnel": None,
+        "proxy_command": None,
+        "agent_forwarding": False,
+        "password_auth": False,
+        "kbdint_auth": False,
+        "connect_timeout": 10,
+        "keepalive_interval": 15,
+        "keepalive_count_max": 3,
+        "known_hosts": str(Path.home() / ".ssh" / "known_hosts"),
+    }
     if user:
         options["username"] = user
     try:

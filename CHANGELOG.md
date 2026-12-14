@@ -7,6 +7,17 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Show measured transfer rates and active node paths in Connections.
+  Hide the private dialer rows used for network sharing.
+- Keep established transfers alive when the desktop heartbeat fails.
+  Probe each upstream TCP socket independently.
+
+### Added
+
+- [Optional idle guard](docs/network.md#idle-guard) for applications that retry interrupted requests.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

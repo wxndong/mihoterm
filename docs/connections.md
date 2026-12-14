@@ -1,9 +1,8 @@
 # Live connections
 
-The connections view shows what the managed Mihomo core is doing right now: the
-active TCP/UDP connections it is proxying, the proxy chain each one uses, and
-how much each is transferring. It is a read-only control surface; it cannot
-start, stop, or close connections.
+The read-only view shows application connections, their routes and current
+transfer rates. It omits the private dialer rows that MihoTerm creates for
+[network sharing](network.md).
 
 ## Opening the view
 
@@ -26,31 +25,29 @@ throughput reading.
 
 - **Host** — the request host (SNI / `Host` header) when known, otherwise the
   destination `ip:port`.
-- **Net** — `tcp` or `udp`.
-- **Chain** — the proxy chain Mihomo used, from outer policy group to the
-  outbound proxy.
-- **Rule** — the routing rule that matched, with its payload (for example
-  `DOMAIN-SUFFIX .com`).
-- **Up** / **Down** — bytes transferred by that connection since it opened.
+- **Net** shows `tcp` or `udp`.
+- **Node path** appears during network sharing. It shows which paths are
+  active for the node endpoint. `Both` means desktop and server sockets
+  coexist. Mihomo supplies no ID linking a request to its underlying dialer.
+- **Chain** lists the outbound proxy followed by its policy groups.
+- **Rule** shows the matching rule and payload.
 
-## Refresh and rate semantics
+Narrow terminals omit **Net** and **Rule**.
 
-Connections and throughput are polled from the Mihomo
-[`/connections`](https://wiki.metacubex.one/en/api/#connections) endpoint on the
-same cadence as the rest of the TUI (the `--refresh-ms` option, default 1500 ms).
-They are HTTP polls; MihoTerm does not open a WebSocket stream, so sub-second
-updates are not available.
+## Transfer rates
 
-The header rate is derived from the delta of Mihomo's monotonic `uploadTotal`
-and `downloadTotal` counters between two successful samples divided by the
-elapsed time, not from a separate `/traffic` stream. If the connection endpoint
-briefly fails the rate is hidden and the next successful sample re-baselines so
-no delta is ever measured across a gap. Rate accuracy therefore depends on the
-core exposing those counters, which all current Mihomo versions do.
+**Up/s** and **Down/s** use the byte difference between two samples of
+the same connection ID and start time, divided by elapsed time. A dash
+means the baseline is missing or the counter reset. Zero means there was
+no measured transfer in that direction.
 
-The connection list is not paginated; every active connection is fetched each
-cycle. A very large connection count is bounded only by the controller's 32 MiB
-response limit.
+The header uses Mihomo's aggregate counters. Both readings come from
+[`/connections`](https://wiki.metacubex.one/en/api/#connections) on the
+dashboard refresh interval (`--refresh-ms`, default 1500 ms). Failed
+refreshes discard the baseline. The controller response limit is 32 MiB.
+
+The optional [idle guard](network.md#idle-guard) runs independently of
+the dashboard. A zero rate alone never triggers a reconnect.
 
 ## Explicit reconnect
 

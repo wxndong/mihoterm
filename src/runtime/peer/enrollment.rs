@@ -38,9 +38,15 @@ impl Inspection {
         if revision != self.revision || active_digest != Some(&self.digest) {
             return Err(Error::PeerChanged);
         }
-        let scope = Settings::new(self.profile.clone(), nodes);
+        let mut scope = Settings::new(self.profile.clone(), nodes);
         if scope.nodes.is_empty() || !scope.nodes.is_subset(&self.nodes) {
             return Err(Error::PeerSettings);
+        }
+        if let Some(previous) = &self.previous
+            && scope.profile == previous.profile
+            && scope.nodes == previous.nodes
+        {
+            scope.guard.clone_from(&previous.guard);
         }
         scope.save(root)?;
         Ok(self.enrolled.as_ref() != Some(&scope.nodes)

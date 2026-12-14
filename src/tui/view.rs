@@ -71,9 +71,9 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             let mode = OperatingMode::from_api(&snapshot.mode)
                 .map_or_else(|| snapshot.mode.clone(), |mode| mode.label().to_owned());
             let mode = match snapshot.upstream {
-                Some(NetworkPath::Desktop) => format!("{mode}  [n] 借用电脑网络"),
-                Some(NetworkPath::Server) => format!("{mode}  [n] 服务器网络"),
-                Some(NetworkPath::Fallback) => format!("{mode}  [n] 借网 · 已回退服务器"),
+                Some(NetworkPath::Desktop) => format!("{mode}  [n] 新连接走电脑"),
+                Some(NetworkPath::Server) => format!("{mode}  [n] 新连接走服务器"),
+                Some(NetworkPath::Fallback) => format!("{mode}  [n] 新连接回退服务器"),
                 Some(NetworkPath::Starting) => format!("{mode}  [n] 检查网络"),
                 None => mode,
             };
@@ -114,56 +114,52 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn render_connections(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let indices = app.visible_connection_indices();
-    let rows = app
-        .snapshot
-        .as_ref()
-        .map(|snapshot| {
-            indices
-                .iter()
-                .filter_map(|index| {
-                    let conn = snapshot.connections.get(*index)?;
-                    Some(Row::new(vec![
-                        Cell::from(conn.host.clone()),
-                        Cell::from(conn.network.clone()),
-                        Cell::from(conn.chains.join(" > ")),
-                        Cell::from(conn.rule.clone()),
-                        Cell::from(format!("{}/s", fmt_rate(conn.upload))),
-                        Cell::from(format!("{}/s", fmt_rate(conn.download))),
-                    ]))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Min(16),
-            Constraint::Length(4),
-            Constraint::Percentage(30),
-            Constraint::Length(14),
-            Constraint::Length(10),
-            Constraint::Length(10),
-        ],
-    )
-    .block(pane_block(" Connections ", true))
-    .header(
-        Row::new(vec![
-            Cell::from("Host"),
-            Cell::from("Net"),
-            Cell::from("Chain"),
-            Cell::from("Rule"),
-            Cell::from("Up"),
-            Cell::from("Down"),
-        ])
-        .style(Style::default().fg(Color::DarkGray)),
-    )
-    .highlight_symbol("> ")
-    .row_highlight_style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    );
+    let show_path = app.snapshot.as_ref().is_some_and(|s| s.upstream.is_some());
+    let wide = area.width >= 112;
+    let mut columns = vec![("Host", Constraint::Fill(2))];
+    if wide {
+        columns.push(("Net", Constraint::Length(4)));
+    }
+    if show_path {
+        columns.push(("Node path", Constraint::Length(9)));
+    }
+    columns.push(("Chain", Constraint::Fill(2)));
+    if wide {
+        columns.push(("Rule", Constraint::Fill(1)));
+    }
+    columns.extend([
+        ("Up/s", Constraint::Length(9)),
+        ("Down/s", Constraint::Length(9)),
+    ]);
+    let rows = indices.iter().filter_map(|index| {
+        let conn = app.snapshot.as_ref()?.connections.get(*index)?;
+        let mut cells = vec![Cell::from(conn.host.as_str())];
+        if wide {
+            cells.push(Cell::from(conn.network.as_str()));
+        }
+        if show_path {
+            cells.push(Cell::from(conn.node_path));
+        }
+        cells.push(Cell::from(conn.chains.join(" > ")));
+        if wide {
+            cells.push(Cell::from(conn.rule.as_str()));
+        }
+        let rates = conn.rate.map_or_else(
+            || ["—".to_owned(), "—".to_owned()],
+            |r| [fmt_rate(r.up_bytes_per_sec), fmt_rate(r.down_bytes_per_sec)],
+        );
+        cells.extend(rates.map(Cell::from));
+        Some(Row::new(cells))
+    });
+    let table = Table::new(rows, columns.iter().map(|c| c.1))
+        .block(pane_block(" Connections ", true))
+        .header(Row::new(columns.iter().map(|c| c.0)).style(Style::default().fg(Color::DarkGray)))
+        .highlight_symbol("> ")
+        .row_highlight_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
 
     let mut state = TableState::default().with_selected(app.selected_connection_position());
     frame.render_stateful_widget(table, area, &mut state);
@@ -589,6 +585,57 @@ mod tests {
         assert!(text.contains("Auto"));
         assert!(text.contains("Proxy A"));
         assert!(text.contains("31 ms"));
+    }
+
+    #[test]
+    fn both_node_paths_and_measured_rates_fit_narrow_and_wide_terminals() {
+        use crate::app::{ConnectionRow, TrafficRate};
+        use crate::runtime::peer::NetworkPath;
+        let mut app = App::new("managed".into());
+        app.apply_refresh(Ok(Snapshot {
+            version: "v1".into(),
+            upstream: Some(NetworkPath::Desktop),
+            mode: "rule".into(),
+            groups: Vec::new(),
+            connections: vec![ConnectionRow {
+                id: "one".into(),
+                host: "app.test".into(),
+                network: "tcp".into(),
+                chains: vec!["Edge".into()],
+                rule: "Match".into(),
+                node_path: "Both",
+                rate: Some(TrafficRate {
+                    up_bytes_per_sec: 0,
+                    down_bytes_per_sec: 2048,
+                }),
+            }],
+            traffic_rate: None,
+        }));
+        for width in [90, 150] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
+            terminal
+                .draw(|f| super::render_connections(f, f.area(), &app))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            for label in [
+                "app.test",
+                "Node path",
+                "Both",
+                "Edge",
+                "Up/s",
+                "Down/s",
+                "0 B",
+                "2.0 KB",
+            ] {
+                assert!(text.contains(label), "missing {label} at width {width}");
+            }
+        }
     }
 
     #[test]

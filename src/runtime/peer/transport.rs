@@ -1,6 +1,9 @@
 //! A bounded TCP-only SOCKS5 adapter for Mihomo's upstream dialer. Connects
 //! only to an enrolled node's endpoint. TLS and proxy credentials stay in core.
-use super::{ApiClient, Endpoint, Error, NetworkPath, TRANSPORT, config, link, supervisor::Plan};
+use super::{
+    ApiClient, Endpoint, Error, NetworkPath, TRANSPORT, activity::Activity, config, link,
+    supervisor::Plan,
+};
 use secrecy::ExposeSecret;
 use std::{
     collections::BTreeMap,
@@ -13,13 +16,16 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpStream, UnixStream},
-    sync::{mpsc, watch},
+    sync::mpsc,
     time::timeout,
 };
 
+pub(super) type Target = (String, u16);
+
 #[derive(Default, Clone)]
 pub(super) struct Routes {
-    allowed: Arc<BTreeMap<(String, u16), String>>,
+    allowed: Arc<BTreeMap<Target, String>>,
+    pub nodes: Arc<BTreeMap<String, Target>>,
     managed_dns: bool,
     ipv6: bool,
 }
@@ -37,17 +43,22 @@ impl Routes {
         {
             return Ok(Self::default());
         }
+        let mut nodes = BTreeMap::new();
         let allowed = config::sequence(&root, "proxies")
             .iter()
             .filter(|p| p["dialer-proxy"].as_str() == Some(TRANSPORT))
             .filter_map(|p| {
                 let host = p["server"].as_str()?;
                 let port = u16::try_from(p["port"].as_u64()?).ok()?;
-                Some(((normalize(host), port), config::lookup(&root, host)?))
+                let resolved = config::lookup(&root, host)?;
+                let target = (normalize(host), port);
+                nodes.insert(p["name"].as_str()?.to_owned(), target.clone());
+                Some((target, resolved))
             })
             .collect();
         Ok(Self {
             allowed: Arc::new(allowed),
+            nodes: Arc::new(nodes),
             managed_dns: root["dns"]["enable"].as_bool() == Some(true),
             ipv6: root["ipv6"].as_bool() != Some(false)
                 && root["dns"]["ipv6"].as_bool() != Some(false),
@@ -71,8 +82,21 @@ pub(super) struct Route {
     pub socket: PathBuf,
     pub runtime: PathBuf,
     pub client: ApiClient,
-    pub state: watch::Receiver<Plan>,
+    pub activity: Activity,
     pub failed: mpsc::Sender<()>,
+}
+
+// Probe the physical leg, not the loopback SOCKS connection. An idle but
+// reachable TCP peer answers in the kernel without seeing application data.
+fn keepalive(stream: &TcpStream) -> io::Result<()> {
+    use socket2::{SockRef, TcpKeepalive};
+    let socket = SockRef::from(stream);
+    socket.set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(Duration::from_secs(60))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(3),
+    )
 }
 
 fn denied() -> io::Error {
@@ -80,7 +104,7 @@ fn denied() -> io::Error {
 }
 
 // RFC 1928 CONNECT + RFC 1929 user/password. No BIND or UDP association.
-async fn authorize(s: &mut TcpStream, key: &str) -> io::Result<(String, u16)> {
+async fn authorize(s: &mut TcpStream, key: &str) -> io::Result<Target> {
     let mut greeting = [0; 3];
     s.read_exact(&mut greeting).await?;
     if greeting != [5, 1, 2] {
@@ -186,10 +210,8 @@ impl Route {
         if self.plan.path == NetworkPath::Desktop {
             if let Ok(Ok(mut wire)) = timeout(Duration::from_secs(2), self.connect(addr)).await {
                 stream.write_all(&accepted).await?;
-                tokio::select! {
-                    result = copy_bidirectional(&mut stream, &mut wire) => { result?; }
-                    _ = self.state.wait_for(|p| p.generation != self.plan.generation) => {}
-                }
+                let _transfer = self.activity.open(target, true);
+                copy_bidirectional(&mut stream, &mut wire).await?;
                 return Ok(());
             }
             let _ = self.failed.try_send(());
@@ -198,7 +220,10 @@ impl Route {
         // No application bytes have been sent. Never replay an open stream.
         let mut direct = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await??;
         direct.set_nodelay(true)?;
+        // Failure to tune optional socket settings must not break a healthy route.
+        let _ = keepalive(&direct);
         stream.write_all(&accepted).await?;
+        let _transfer = self.activity.open(target, false);
         copy_bidirectional(&mut stream, &mut direct).await?;
         Ok(())
     }

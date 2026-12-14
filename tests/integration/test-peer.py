@@ -40,7 +40,7 @@ class Upstream(socketserver.StreamRequestHandler):
     """Label the physical path of every request, including held connections."""
 
     def handle(self):
-        self.connection.settimeout(45)
+        self.connection.settimeout(90)
         if not read_headers(self.rfile).startswith(b"CONNECT "):
             return
         self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -147,7 +147,7 @@ def test_peer(base, binary, core, legacy):
 
     def run(*args, ok=True):
         result = subprocess.run(
-            cli + list(args), env=env, capture_output=True, text=True, timeout=30
+            cli + list(args), env=env, capture_output=True, text=True, timeout=30, check=False
         )
         assert (result.returncode == 0) == ok, (args, result.stderr)
         return result.stdout
@@ -238,6 +238,7 @@ def test_peer(base, binary, core, legacy):
             path.write_text(
                 json.dumps(
                     {
+                        "find-process-mode": "always",
                         "proxies": [
                             {"name": "One", "type": "http", "server": "127.0.0.1", "port": port},
                             {"name": "Two", "type": "http", "server": "127.0.0.1", "port": other},
@@ -392,20 +393,63 @@ def test_peer(base, binary, core, legacy):
         wait_for(lambda: chose(remote))
         check(b"desktop")
         assert record()["mixed_port"] == rec["mixed_port"]
-        print("ok - hot preference toggle, both held transfers survived", flush=True)
+        paths_file = Path(rec["runtime_dir"]) / "peer-flows.json"
+
+        def both_paths():
+            one = json.loads(paths_file.read_text())["One"]
+            return one["desktop"] > 0 and one["server"] > 0
+
+        wait_for(both_paths)
+        assert paths_file.stat().st_mode & 0o077 == 0
+        print("ok - hot preference toggle, both held paths observed", flush=True)
         wire.stalled.set()
         assert wire.miss.wait(5)
         wait_for(lambda: chose("server"))
         check(b"server")
         ping(native, b"server")
-        assert select.select([peer], [], [], 8)[0], "dead uplink was reused"
-        with contextlib.suppress(ConnectionResetError):
-            assert not peer.read(1)
+        # The probe socket is stalled, but this desktop stream still works.
+        time.sleep(4)
+        ping(peer, b"desktop")
         wire.stalled.clear()
         wait_for(lambda: chose(remote))
         check(b"desktop")
         ping(native, b"server")
-        print("ok - stalled link evicted, native transfer survived, automatic return", flush=True)
+        print(
+            "ok - stalled heartbeat diverted new dials, both held transfers survived, automatic return",
+            flush=True,
+        )
+
+        # Three new streams through the same node. Only the matching,
+        # silent one may be retired. Old streams must survive arming as well.
+        process = next(
+            c["metadata"]["process"]
+            for c in api("/connections")["connections"]
+            if c["metadata"]["host"] == "echo.test" and c["metadata"]["process"]
+        )
+        guard = ("network", "guard", "set", "--process", process, "--host", "echo.test")
+        run(*guard, "--idle-seconds", "0", ok=False)
+        run(*guard, "--idle-seconds", "6")
+        assert "idle guard" in run("network", "status")
+        with stream() as silent, stream() as busy, stream("quiet.test") as quiet:
+            for fp in (silent, busy, quiet):
+                ping(fp, b"desktop")
+            end = time.monotonic() + 18
+            while not select.select([silent], [], [], 0.5)[0]:
+                assert time.monotonic() < end, "idle connection did not close"
+                ping(busy, b"desktop")
+            with contextlib.suppress(ConnectionResetError):
+                assert not silent.read(1)
+            for fp in (busy, quiet, peer):
+                ping(fp, b"desktop")
+            ping(native, b"server")
+            check(b"desktop")
+        run("network", "guard", "off")
+        assert "idle guard" not in run("network", "status")
+        assert record() == rec
+        print(
+            "ok - only the expired stream closed, client retry and healthy peers survived",
+            flush=True,
+        )
 
         run("profile", "source", "demo", "--file", profile(updated), "--apply")
         wait_for(lambda: chose(remote))

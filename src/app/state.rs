@@ -1892,8 +1892,8 @@ mod tests {
                 network: "tcp".into(),
                 chains: vec!["Proxy A".into()],
                 rule: "DOMAIN-SUFFIX .com".into(),
-                upload: 10,
-                download: 20,
+                node_path: "—",
+                rate: None,
             },
             ConnectionRow {
                 id: "conn-b".into(),
@@ -1901,8 +1901,8 @@ mod tests {
                 network: "udp".into(),
                 chains: vec!["DIRECT".into()],
                 rule: "DIRECT".into(),
-                upload: 0,
-                download: 0,
+                node_path: "—",
+                rate: None,
             },
         ];
         snapshot

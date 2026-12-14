@@ -178,7 +178,7 @@ pub struct ConnectionsResponse {
     pub connections: Vec<Connection>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct Connection {
     #[serde(default)]
     pub id: String,
@@ -214,6 +214,8 @@ pub struct ConnectionMetadata {
     pub destination_port: String,
     #[serde(default)]
     pub host: String,
+    #[serde(default)]
+    pub process: String,
     #[serde(default, rename = "processPath")]
     pub process_path: String,
 }

@@ -1,7 +1,7 @@
 mod terminal;
 mod view;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
@@ -170,7 +170,7 @@ async fn refresh_worker(
     snapshot_sender: mpsc::Sender<Result<Snapshot, ApiError>>,
     mut refresh_receiver: mpsc::Receiver<()>,
 ) {
-    let mut prev_traffic: Option<(u64, u64, Instant)> = None;
+    let mut prev_traffic: Option<crate::app::TrafficSample> = None;
     loop {
         let snapshot = match fetch_snapshot(&client).await {
             Ok(snapshot) => Ok(enrich_with_connections(&client, snapshot, &mut prev_traffic).await),

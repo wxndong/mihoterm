@@ -1,4 +1,9 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use crate::runtime::peer::activity::{self, NodePaths};
 
 use crate::mihomo::{
     ApiClient, ApiError, ConnectionMetadata, ConnectionsResponse, ProxiesResponse, RuntimeConfig,
@@ -62,8 +67,8 @@ pub struct ConnectionRow {
     pub network: String,
     pub chains: Vec<String>,
     pub rule: String,
-    pub upload: u64,
-    pub download: u64,
+    pub node_path: &'static str,
+    pub rate: Option<TrafficRate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,48 +157,109 @@ pub async fn fetch_snapshot(client: &ApiClient) -> Result<Snapshot, ApiError> {
     Ok(Snapshot::from_api(version?, config?, proxies, upstream))
 }
 
-/// Folds live connection state into a snapshot fetched by `fetch_snapshot`.
-///
-/// The rate is derived from the delta of mihomo's monotonic `uploadTotal` /
-/// `downloadTotal` counters between two successful samples. `prev` carries the
-/// previous sample plus its timestamp; it is rebaselined to `None` whenever the
-/// connection endpoint fails or the primary snapshot errors so the next success
-/// never produces a delta measured across a gap.
+#[derive(Clone, Copy)]
+struct Bytes {
+    up: u64,
+    down: u64,
+}
+
+impl Bytes {
+    fn rate(self, next: Self, elapsed: Duration) -> Option<TrafficRate> {
+        if elapsed.is_zero() || next.up < self.up || next.down < self.down {
+            return None;
+        }
+        Some(TrafficRate {
+            up_bytes_per_sec: rate_per_sec(self.up, next.up, elapsed),
+            down_bytes_per_sec: rate_per_sec(self.down, next.down, elapsed),
+        })
+    }
+}
+
+pub(crate) struct TrafficSample {
+    at: Instant,
+    total: Bytes,
+    rows: HashMap<String, (String, Bytes)>,
+}
+
+/// Keep one baseline per live ID. A missing snapshot breaks the sampling
+/// interval, and a new connection has no rate until its second observation.
 pub(crate) async fn enrich_with_connections(
     client: &ApiClient,
     mut snapshot: Snapshot,
-    prev: &mut Option<(u64, u64, Instant)>,
+    prev: &mut Option<TrafficSample>,
 ) -> Snapshot {
     match client.connections().await {
         Ok(response) => {
             let now = Instant::now();
-            let rate = prev.map(|(up_prev, down_prev, at)| TrafficRate {
-                up_bytes_per_sec: rate_per_sec(up_prev, response.upload_total, now - at),
-                down_bytes_per_sec: rate_per_sec(down_prev, response.download_total, now - at),
-            });
-            snapshot.connections = connection_rows(&response);
-            snapshot.traffic_rate = rate;
-            *prev = Some((response.upload_total, response.download_total, now));
+            let paths = snapshot
+                .upstream
+                .map(|_| activity::read(client).unwrap_or_default());
+            let (rows, sample) = connection_rows(response, paths.as_ref(), prev.as_ref(), now);
+            snapshot.traffic_rate = prev
+                .as_ref()
+                .and_then(|p| p.total.rate(sample.total, now - p.at));
+            snapshot.connections = rows;
+            *prev = Some(sample);
         }
         Err(_) => *prev = None,
     }
     snapshot
 }
 
-fn connection_rows(response: &ConnectionsResponse) -> Vec<ConnectionRow> {
-    response
-        .connections
-        .iter()
-        .map(|conn| ConnectionRow {
-            id: conn.id.clone(),
+fn connection_rows(
+    response: ConnectionsResponse,
+    paths: Option<&NodePaths>,
+    previous: Option<&TrafficSample>,
+    at: Instant,
+) -> (Vec<ConnectionRow>, TrafficSample) {
+    let mut sample = TrafficSample {
+        at,
+        total: Bytes {
+            up: response.upload_total,
+            down: response.download_total,
+        },
+        rows: HashMap::with_capacity(response.connections.len()),
+    };
+    let mut rows = Vec::with_capacity(response.connections.len());
+    for conn in response.connections {
+        if paths.is_some() && activity::is_transport(&conn) {
+            continue;
+        }
+        let bytes = Bytes {
+            up: conn.upload,
+            down: conn.download,
+        };
+        let rate = previous.and_then(|prev| {
+            let (start, counters) = prev.rows.get(&conn.id)?;
+            if *start != conn.start {
+                return None;
+            }
+            counters.rate(bytes, at - prev.at)
+        });
+        if !conn.id.is_empty() {
+            sample.rows.insert(conn.id.clone(), (conn.start, bytes));
+        }
+        let node_path = match paths {
+            Some(paths) if paths.is_empty() => "—",
+            Some(paths) if conn.metadata.network == "tcp" => conn
+                .chains
+                .iter()
+                .find_map(|node| paths.get(node))
+                .map_or("Server", |paths| paths.label()),
+            Some(_) => "Server",
+            None => "—",
+        };
+        rows.push(ConnectionRow {
+            id: conn.id,
             host: connection_host(&conn.metadata),
-            network: conn.metadata.network.clone(),
-            chains: conn.chains.clone(),
+            network: conn.metadata.network,
+            chains: conn.chains,
             rule: combined_rule(&conn.rule, &conn.rule_payload),
-            upload: conn.upload,
-            download: conn.download,
-        })
-        .collect()
+            node_path,
+            rate,
+        });
+    }
+    (rows, sample)
 }
 
 fn connection_host(metadata: &ConnectionMetadata) -> String {
@@ -302,7 +368,7 @@ mod tests {
             ],
         };
 
-        let rows = connection_rows(&response);
+        let (rows, _) = connection_rows(response, None, None, std::time::Instant::now());
 
         assert_eq!(rows[0].host, "example.com");
         assert_eq!(rows[0].rule, "DOMAIN-SUFFIX .com");
@@ -310,9 +376,86 @@ mod tests {
             rows[0].chains,
             vec!["Proxy A".to_owned(), "DIRECT".to_owned()]
         );
-        assert_eq!(rows[0].upload, 10);
+        assert_eq!(rows[0].rate, None);
         assert_eq!(rows[1].host, "192.0.2.1:443");
         assert!(rows[1].rule.is_empty());
+    }
+
+    #[test]
+    fn rates_follow_ids_and_require_a_continuous_sample() {
+        use std::time::Instant;
+        let start = Instant::now();
+        let response = |items: &[(&str, &str, u64, u64)]| ConnectionsResponse {
+            upload_total: 0,
+            download_total: 0,
+            connections: items
+                .iter()
+                .map(|&(id, start, upload, download)| Connection {
+                    id: id.into(),
+                    start: start.into(),
+                    upload,
+                    download,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let (rows, first) = connection_rows(
+            response(&[("a", "1", 1000, 2100), ("b", "1", 900, 200)]),
+            None,
+            None,
+            start,
+        );
+        assert!(rows.iter().all(|r| r.rate.is_none()));
+        let (rows, second) = connection_rows(
+            response(&[
+                ("b", "1", 900, 200),
+                ("a", "1", 1010, 2115),
+                ("c", "1", 4, 7),
+            ]),
+            None,
+            Some(&first),
+            start + Duration::from_millis(500),
+        );
+        assert_eq!(rows[0].rate.unwrap().up_bytes_per_sec, 0);
+        assert_eq!(rows[1].rate.unwrap().up_bytes_per_sec, 20);
+        assert_eq!(rows[1].rate.unwrap().down_bytes_per_sec, 30);
+        assert_eq!(rows[2].rate, None);
+        let (rows, third) = connection_rows(
+            response(&[("a", "2", 1050, 2140), ("c", "1", 0, 10)]),
+            None,
+            Some(&second),
+            start + Duration::from_secs(1),
+        );
+        assert!(rows.iter().all(|r| r.rate.is_none()));
+        assert!(!third.rows.contains_key("b"));
+    }
+
+    #[test]
+    fn only_hide_the_generated_inner_transport_in_managed_sessions() {
+        use std::time::Instant;
+        let mut inner = Connection {
+            chains: vec!["MihoTerm.Adapter".into(), "MihoTerm.Transport".into()],
+            ..Default::default()
+        };
+        inner.metadata.kind = "Inner".into();
+        let mut app = inner.clone();
+        app.metadata.kind = "HTTPS".into();
+        let response = ConnectionsResponse {
+            upload_total: 0,
+            download_total: 0,
+            connections: vec![inner, app],
+        };
+        let now = Instant::now();
+        assert_eq!(
+            connection_rows(response.clone(), None, None, now).0.len(),
+            2
+        );
+        assert_eq!(
+            connection_rows(response, Some(&Default::default()), None, now)
+                .0
+                .len(),
+            1
+        );
     }
 
     #[test]

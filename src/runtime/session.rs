@@ -152,6 +152,21 @@ impl SessionManager {
         super::peer::select(&self.state_root, preference)
     }
 
+    pub fn set_idle_guard(
+        &self,
+        guard: Option<super::peer::IdleGuard>,
+    ) -> Result<(), RuntimeError> {
+        let _lock = try_acquire_lock(&self.root)?;
+        let active = self.active_locked()?;
+        super::peer::set_guard(
+            &self.state_root,
+            active
+                .as_ref()
+                .map(|s| (s.profile(), s.record.runtime_dir.as_path())),
+            guard,
+        )
+    }
+
     pub fn toggle_network(&self, profile: &str) -> Result<super::peer::Preference, RuntimeError> {
         let _lock = try_acquire_lock(&self.root)?;
         super::peer::toggle(&self.state_root, profile)

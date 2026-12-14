@@ -1,8 +1,10 @@
 //! A peer changes how a server reaches a subscribed node, never the exit node.
 //! The companion receives a numeric endpoint and the node protocol's bytes.
 //! It does not receive the subscription or act as the application's proxy.
+pub(crate) mod activity;
 mod config;
 mod enrollment;
+mod guard;
 mod link;
 mod projection;
 mod supervisor;
@@ -14,6 +16,7 @@ use config::ADAPTER;
 pub use config::{Preference, Settings, TRANSPORT};
 pub use enrollment::inspect;
 pub(super) use enrollment::wait_for_endpoint;
+pub use guard::IdleGuard;
 pub use link::{attach, socket_dir};
 use projection::Endpoint;
 use secrecy::SecretString;
@@ -102,6 +105,23 @@ fn check_capture(state: &Path) -> Result<(), Error> {
         return Err(Error::PeerTun);
     }
     Ok(())
+}
+
+pub(super) fn set_guard(
+    root: &Path,
+    session: Option<(&str, &Path)>,
+    guard: Option<IdleGuard>,
+) -> Result<(), Error> {
+    let mut settings = Settings::load(root)?.ok_or(Error::PeerUnavailable)?;
+    if guard.is_some()
+        && !session.is_some_and(|(profile, dir)| {
+            profile == settings.profile && dir.join(activity::FILE).is_file()
+        })
+    {
+        return Err(Error::PeerGuardUnavailable);
+    }
+    settings.guard = guard;
+    settings.save(root)
 }
 
 pub(super) fn select(root: &Path, preference: Preference) -> Result<(), Error> {
@@ -263,8 +283,15 @@ pub async fn report(
     } else {
         "desktop"
     };
-    Ok(format!(
+    let mut message = format!(
         "Network | {} | prefer {preference} | link {link} | new upstream connections via {status} | {scope}",
         settings.profile
-    ))
+    );
+    if let Some(guard) = settings.guard {
+        message.push_str(&format!(
+            " | idle guard: {} → {} ({}s)",
+            guard.process, guard.host, guard.idle_seconds
+        ));
+    }
+    Ok(message)
 }

@@ -521,7 +521,7 @@ async fn run_session_tui(
     state_dir: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let client = session.api_client(request_timeout)?;
-    let display = format!("managed  mixed 127.0.0.1:{}", session.mixed_port());
+    let display = format!("managed  HTTP+SOCKS 127.0.0.1:{}", session.mixed_port());
     let active_profile = session.profile().to_owned();
     let store =
         ProfileStore::new(profiles_dir)?.with_download_fallback(session.download_proxy()?)?;
@@ -844,7 +844,10 @@ async fn run_network(
     command: NetworkCommand,
     paths: &AppPaths,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use mihoterm::runtime::peer::{self, Preference, Settings};
+    use mihoterm::{
+        cli::GuardAction,
+        runtime::peer::{self, IdleGuard, Preference, Settings},
+    };
 
     let manager = managed_session_manager(paths)?;
     let root = paths.state_dir();
@@ -858,6 +861,22 @@ async fn run_network(
             println!("{}", peer::preview(&scope, &path)?);
         }
         NetworkCommand::Watch => manager.watch_network().await?,
+        NetworkCommand::Guard { action } => match action {
+            GuardAction::Set {
+                process,
+                host,
+                idle_seconds,
+            } => {
+                manager.set_idle_guard(Some(IdleGuard::new(process, host, idle_seconds)))?;
+                println!(
+                    "Idle guard enabled for new connections. The application must retry interrupted requests."
+                );
+            }
+            GuardAction::Off => {
+                manager.set_idle_guard(None)?;
+                println!("Idle guard disabled.");
+            }
+        },
         NetworkCommand::Inspect => {
             let store = ProfileStore::new(paths.profiles_dir())?;
             let session = manager.active()?.ok_or(RuntimeError::SessionNotRunning)?;

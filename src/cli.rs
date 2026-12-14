@@ -313,6 +313,21 @@ pub enum ProfileCommand {
 }
 
 #[derive(Debug, Clone, Subcommand)]
+pub enum GuardAction {
+    /// Release a matching connection after both directions stay idle. The app must retry.
+    Set {
+        #[arg(long)]
+        process: String,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        idle_seconds: u64,
+    },
+    /// Stop applying the application deadline.
+    Off,
+}
+
+#[derive(Debug, Clone, Subcommand)]
 pub enum NetworkCommand {
     /// Preview eligible nodes and every policy group that refers to them.
     Plan {
@@ -330,6 +345,11 @@ pub enum NetworkCommand {
         profile: Option<String>,
         #[arg(long = "node", requires = "profile")]
         nodes: Vec<String>,
+    },
+    /// Configure a deadline for new TCP connections from one retry-capable application.
+    Guard {
+        #[command(subcommand)]
+        action: GuardAction,
     },
     /// Remove the saved network lending policy.
     Disable,

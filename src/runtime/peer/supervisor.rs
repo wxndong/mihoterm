@@ -1,7 +1,7 @@
 //! Own the authenticated loopback adapter for the lifetime of one managed
 //! session. The policy monitor and the accept loop progress independently.
 use super::{
-    ApiClient, Endpoint, Error, KEY_FILE, NetworkPath, PATH_FILE, Preference, Settings,
+    ApiClient, Endpoint, Error, KEY_FILE, NetworkPath, PATH_FILE, Preference, Settings, activity,
     check_capture, link, transport,
 };
 use crate::runtime::{process::random_hex, session::replace_private};
@@ -20,7 +20,7 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
-const CHECK_INTERVAL: Duration = Duration::from_secs(3);
+pub(super) const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_CONNECTIONS: usize = 128;
 
 pub(in crate::runtime) struct Bridge {
@@ -28,6 +28,7 @@ pub(in crate::runtime) struct Bridge {
     endpoint: Arc<Endpoint>,
     root: PathBuf,
     socket: PathBuf,
+    activity: activity::Activity,
 }
 
 impl Bridge {
@@ -75,6 +76,7 @@ impl Bridge {
             endpoint: Arc::new(endpoint),
             root: state.to_owned(),
             socket: state.join("peer.sock"),
+            activity: activity::Activity::default(),
         })
     }
 
@@ -113,6 +115,7 @@ impl Bridge {
         // A blocked heartbeat or controller query cannot block new TCP accepts.
         tokio::select! {
             () = self.monitor(runtime, state, failures) => (),
+            () = super::guard::monitor(&self.root, runtime, &client, receiver.clone()) => (),
             () = self.serve(&client, receiver, failed, runtime) => (),
         }
     }
@@ -128,26 +131,32 @@ impl Bridge {
         let mut health = Health::default();
         let mut plan = Plan::default();
         let mut reported = None;
+        let mut paths = None;
         loop {
             let previous = plan.path;
             let mut changed = false;
             tokio::select! {
                 _ = poll.tick() => {
                     changed = plan.refresh(runtime, &self.endpoint);
-                    let requested = Settings::load(&self.root)
-                        .ok()
-                        .flatten()
-                        .map_or(Preference::Server, |settings| settings.preference);
+                    let settings = Settings::load(&self.root).ok().flatten();
+                    let requested = settings.as_ref().map_or(Preference::Server, |s| s.preference);
+                    let guard = settings.and_then(|s| s.guard);
+                    changed |= plan.guard != guard;
+                    plan.guard = guard;
                     let ready = health.observe(link::alive(&self.socket).await);
                     plan.path = match requested {
                         Preference::Server => NetworkPath::Server,
                         Preference::Peer if ready && !plan.routes.is_empty() => NetworkPath::Desktop,
                         Preference::Peer => NetworkPath::Fallback,
                     };
-                    if health.stale() {
-                        // Existing server transfers survive a failed desktop lease.
-                        plan.generation = plan.generation.wrapping_add(1);
-                        changed = true;
+                    // Heartbeats gate new dials only. A missed check is not
+                    // evidence that any particular open stream has failed.
+                    let current = self.activity.snapshot(&plan.routes.nodes);
+                    if paths.as_ref() != Some(&current)
+                        && let Ok(bytes) = serde_json::to_vec(&current)
+                        && replace_private(&runtime.join(activity::FILE), &bytes).is_ok()
+                    {
+                        paths = Some(current);
                     }
                 }
                 Some(()) = failures.recv() => {
@@ -193,7 +202,7 @@ impl Bridge {
                         socket: self.socket.clone(),
                         plan: state.borrow().clone(),
                         client: client.clone(),
-                        state: state.clone(),
+                        activity: self.activity.clone(),
                         failed: failed.clone(),
                     };
                     tasks.spawn(async move {
@@ -210,19 +219,27 @@ impl Bridge {
 #[derive(Default, Clone)]
 pub(super) struct Plan {
     pub(super) routes: transport::Routes,
+    pub(super) guard: Option<super::IdleGuard>,
     revision: Option<(u64, i64, i64)>,
     pub(super) path: NetworkPath,
-    pub(super) generation: u64,
 }
 
 impl Plan {
     // A successful profile reload atomically replaces the runtime file.
     // Recheck its identity after authentication too: a saved selector can
     // be restored by Mihomo before the next background heartbeat.
-    pub(super) fn refresh(&mut self, runtime: &Path, peer: &Endpoint) -> bool {
-        let revision = fs::symlink_metadata(runtime.join("runtime.yaml"))
+    fn revision(runtime: &Path) -> Option<(u64, i64, i64)> {
+        fs::symlink_metadata(runtime.join("runtime.yaml"))
             .ok()
-            .map(|m| (m.ino(), m.mtime(), m.mtime_nsec()));
+            .map(|m| (m.ino(), m.mtime(), m.mtime_nsec()))
+    }
+
+    pub(super) fn is_current(&self, runtime: &Path) -> bool {
+        self.revision.is_some() && self.revision == Self::revision(runtime)
+    }
+
+    pub(super) fn refresh(&mut self, runtime: &Path, peer: &Endpoint) -> bool {
+        let revision = Self::revision(runtime);
         if revision == self.revision {
             return false;
         }
@@ -244,26 +261,20 @@ impl Plan {
 #[derive(Default)]
 struct Health {
     good: u8,
-    missed: u8,
     retry: Option<Instant>,
 }
 
 impl Health {
     fn observe(&mut self, ok: bool) -> bool {
         if !ok {
-            self.missed = self.missed.saturating_add(1);
             self.good = 0;
             return false;
         }
-        self.missed = 0;
         if self.retry.is_some_and(|t| Instant::now() < t) {
             return false;
         }
         self.good = self.good.saturating_add(1);
         self.good >= 2
-    }
-    fn stale(&self) -> bool {
-        self.missed == 2
     }
     fn backoff(&mut self) {
         self.good = 0;
@@ -281,14 +292,9 @@ mod tests {
         assert!(!h.observe(true));
         assert!(h.observe(true));
         assert!(!h.observe(false));
-        assert!(!h.stale());
         assert!(!h.observe(true));
         assert!(h.observe(true));
         assert!(!h.observe(false));
-        assert!(!h.observe(false));
-        assert!(h.stale());
-        assert!(!h.observe(false));
-        assert!(!h.stale());
         h.backoff();
         assert!(!h.observe(true));
         assert!(!h.observe(true));

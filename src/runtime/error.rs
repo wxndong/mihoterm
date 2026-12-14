@@ -10,6 +10,14 @@ pub enum RuntimeError {
     #[error("invalid network scope. Select supported TCP nodes without a chained dialer")]
     PeerSettings,
 
+    #[error(
+        "specify an exact process name, host and deadline of at least two monitoring intervals (6s)"
+    )]
+    PeerGuard,
+
+    #[error("idle guard requires the active paired profile and a compatible running transport")]
+    PeerGuardUnavailable,
+
     #[error("use an owner-only state directory with a short SSH-safe path (up to 85 bytes)")]
     PeerDirectory,
 

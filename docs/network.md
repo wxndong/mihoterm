@@ -61,3 +61,31 @@ recovery. Interrupted requests need a retry.
 Press **Ctrl-C** to stop foreground sharing and see usage per server.
 There is no default data cap. For macOS login jobs, reopen the launcher
 and enter the same host to manage or remove it.
+
+Press **c** for [active node paths and transfer rates](connections.md).
+Old and new paths can coexist while existing requests finish.
+
+The desktop connects to the node over its physical interface. It does
+not send the server's proxy traffic through the desktop proxy again.
+A missed heartbeat changes routing for new connections only.
+
+## Idle guard
+
+TCP keepalive checks individual upstream sockets. A live TCP peer can
+still stop delivering application data. For an app that can retry, you
+can set a deadline on the paired server. Choose a value longer than the
+app's normal pauses. This example uses 120 seconds.
+
+```sh
+mihoterm network guard set --process myclient --host api.example.org --idle-seconds 120
+mihoterm network status
+mihoterm network guard off
+```
+
+The guard is off by default. It covers only new TCP connections on paired
+nodes with the exact process and host reported by Mihomo. Missing process
+metadata skips protection. Check the profile's `find-process-mode` setting.
+
+After both directions stay idle, MihoTerm rechecks the counters and closes
+only the expired connection. The app must retry. A legitimate pause can
+also exceed the deadline. Never enable this for non-retryable work.
