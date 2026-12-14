@@ -22,7 +22,7 @@ pub fn socket_dir(state: &Path) -> Result<PathBuf, Error> {
 
 /// OpenSSH needs a stream-local path with room for a slash, nonce and suffix.
 pub(super) fn private_directory(state: &Path) -> Result<PathBuf, Error> {
-    let path = fs::canonicalize(state).map_err(|_| Error::PeerDirectory)?;
+    let path = fs::canonicalize(super::workspace(state)?).map_err(|_| Error::PeerDirectory)?;
     let meta = fs::metadata(&path).map_err(|_| Error::PeerDirectory)?;
     let bytes = path.as_os_str().as_encoded_bytes();
     if !meta.is_dir()

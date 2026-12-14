@@ -42,7 +42,7 @@ impl Bridge {
     // A restarted upgrade watcher must reuse the exact address and credentials
     // held by the running core. Never silently move it to a different port.
     pub async fn resume(state: &Path, runtime: &Path) -> Result<Option<Self>, Error> {
-        if !runtime
+        if !super::workspace(runtime)?
             .join(KEY_FILE)
             .try_exists()
             .map_err(|_| Error::PeerSettings)?
@@ -75,7 +75,7 @@ impl Bridge {
             listener,
             endpoint: Arc::new(endpoint),
             root: state.to_owned(),
-            socket: state.join("peer.sock"),
+            socket: super::workspace(state)?.join("peer.sock"),
             activity: activity::Activity::default(),
         })
     }
@@ -84,7 +84,7 @@ impl Bridge {
         let body =
             serde_json::to_vec(&(self.endpoint.port, self.endpoint.password.expose_secret()))
                 .map_err(|_| Error::ConfigurationSerialization)?;
-        replace_private(&dir.join(KEY_FILE), &body)
+        replace_private(&super::workspace(dir)?.join(KEY_FILE), &body)
     }
 
     // The transport owner waits for enrollment before opening a listener.
@@ -110,11 +110,14 @@ impl Bridge {
     }
 
     async fn run(self, client: ApiClient, runtime: &Path) {
+        let Ok(control) = super::workspace(runtime) else {
+            return;
+        };
         let (state, receiver) = watch::channel(Plan::default());
         let (failed, failures) = mpsc::channel(1);
         // A blocked heartbeat or controller query cannot block new TCP accepts.
         tokio::select! {
-            () = self.monitor(runtime, state, failures) => (),
+            () = self.monitor(runtime, &control, state, failures) => (),
             () = super::guard::monitor(&self.root, runtime, &client, receiver.clone()) => (),
             () = self.serve(&client, receiver, failed, runtime) => (),
         }
@@ -123,6 +126,7 @@ impl Bridge {
     async fn monitor(
         &self,
         runtime: &Path,
+        control: &Path,
         state: watch::Sender<Plan>,
         mut failures: mpsc::Receiver<()>,
     ) {
@@ -154,7 +158,7 @@ impl Bridge {
                     let current = self.activity.snapshot(&plan.routes.nodes);
                     if paths.as_ref() != Some(&current)
                         && let Ok(bytes) = serde_json::to_vec(&current)
-                        && replace_private(&runtime.join(activity::FILE), &bytes).is_ok()
+                        && replace_private(&control.join(activity::FILE), &bytes).is_ok()
                     {
                         paths = Some(current);
                     }
@@ -172,7 +176,7 @@ impl Bridge {
             // Retrying a failed status write must not interrupt the data plane.
             if reported != Some(plan.path)
                 && let Ok(bytes) = serde_json::to_vec(&plan.path)
-                && replace_private(&runtime.join(PATH_FILE), &bytes).is_ok()
+                && replace_private(&control.join(PATH_FILE), &bytes).is_ok()
             {
                 reported = Some(plan.path);
             }

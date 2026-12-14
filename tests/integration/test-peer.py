@@ -124,7 +124,7 @@ def check_access(runtime_dir, outside_port):
     return address
 
 
-def test_peer(base, binary, core, legacy):
+def test_peer(base, binary, core, legacy, previous=None):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -170,7 +170,7 @@ def test_peer(base, binary, core, legacy):
             handles.callback(lambda: proc.kill() if proc.poll() is None else None)
             assert select.select([proc.stdout], [], [], 4)[0]
             assert proc.stdout.readline() == b"READY\n"
-            assert (state / "peer.sock").is_socket()
+            assert (sock.parent / "peer.sock").is_socket()
             yield wire, proc
 
     def record():
@@ -283,6 +283,8 @@ def test_peer(base, binary, core, legacy):
             stack.callback(lambda: watcher.terminate() if watcher.poll() is None else None)
             return watcher
 
+        if previous:
+            cli[0] = str(previous)
         if legacy:
             watcher = start_watcher()
         else:
@@ -295,6 +297,54 @@ def test_peer(base, binary, core, legacy):
         assert rec["controller_secret"] not in json.dumps(inspect)
         assert "127.0.0.1" not in json.dumps(inspect)
         pair = ("network", "pair", "--revision", inspect["revision"])
+        if previous:
+            # Hand off the same live core between two independent transports.
+            run(*pair, "--node", "One")
+            nonce = "0123456789abcdef"
+            old, owner = stack.enter_context(lease(state / (nonce + ".sock"), nonce))
+            old.label = b"old"
+            wait_for(lambda: chose(remote))
+            held = stack.enter_context(stream())
+            ping(held, b"old")
+            run("network", "server")
+            wait_for(lambda: chose("server"))
+            owner.stdin.write(b"\x01")
+            owner.stdin.flush()
+            assert select.select([owner.stdout], [], [], 4)[0] and owner.stdout.read(1) == b"\x01"
+            direct = stack.enter_context(stream())
+            ping(direct, b"server")
+            cli[0] = str(binary)
+            slot = state / "peer.d"
+            slot.symlink_to(state)
+            run("network", "directory", ok=False)
+            slot.unlink()
+            slot.mkdir(mode=0o700)
+            (Path(rec["runtime_dir"]) / "peer.d").mkdir(mode=0o700)
+            start_watcher()
+            revision = json.loads(run("network", "inspect"))["revision"]
+            run("network", "pair", "--revision", revision, "--node", "One")
+            assert Path(run("network", "directory").strip()) == slot
+            stack.enter_context(lease(slot / (nonce + ".sock"), nonce))
+            wait_for(lambda: chose(remote))
+            run(
+                "network",
+                "guard",
+                "set",
+                "--process",
+                "client",
+                "--host",
+                "echo.test",
+                "--idle-seconds",
+                "120",
+            )
+            check(b"desktop")
+            time.sleep(1.2)
+            assert owner.poll() is None and record() == rec
+            assert api("/proxies")["proxies"]["GLOBAL"]["now"] == "Work"
+            ping(held, b"old")
+            ping(direct, b"server")
+            print("ok - new desktop serves new traffic and both previous paths still transfer")
+            return
         run(*pair, ok=False)
         run(*pair, "--node", "missing", ok=False)
         assert not policy.exists()
@@ -497,7 +547,16 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--mihomo", type=Path, required=True)
     parser.add_argument("--legacy-binary", type=Path)
+    parser.add_argument("--previous-peer", type=Path, help="v0.2.0 watcher for a rolling upgrade")
     args = parser.parse_args()
+    if args.previous_peer and not args.legacy_binary:
+        parser.error("--previous-peer requires --legacy-binary")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="mt-peer-", dir="/tmp") as root:
-        test_peer(Path(root), args.binary.resolve(), args.mihomo.resolve(), args.legacy_binary)
+        test_peer(
+            Path(root),
+            args.binary.resolve(),
+            args.mihomo.resolve(),
+            args.legacy_binary,
+            args.previous_peer,
+        )

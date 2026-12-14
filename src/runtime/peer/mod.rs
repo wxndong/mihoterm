@@ -23,13 +23,32 @@ use secrecy::SecretString;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     time::Duration,
 };
 pub(super) use supervisor::Bridge;
 
 const KEY_FILE: &str = "peer-endpoint.json";
 const PATH_FILE: &str = "peer-path.json";
+
+/// A rolling upgrade can stage a private directory alongside a legacy
+/// transport. The old owner keeps its listener, lock and SSH lease until
+/// its streams finish. The managed session and runtime.yaml remain shared.
+pub(super) fn workspace(root: &Path) -> Result<PathBuf, Error> {
+    let path = root.join("peer.d");
+    match fs::symlink_metadata(&path) {
+        Ok(m)
+            if m.is_dir()
+                && m.mode() & 0o077 == 0
+                && m.uid() == rustix::process::geteuid().as_raw() =>
+        {
+            Ok(path)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(root.to_owned()),
+        _ => Err(Error::PeerDirectory),
+    }
+}
 
 /// The observed first hop. A fallback keeps the user's desktop preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -60,7 +79,7 @@ pub fn selection(
     client: &ApiClient,
     proxies: &crate::mihomo::ProxiesResponse,
 ) -> Option<NetworkPath> {
-    let dir = client.managed_runtime()?;
+    let dir = workspace(client.managed_runtime()?).ok()?;
     let group = proxies.proxies.get(TRANSPORT)?;
     if group.all != [ADAPTER] || !dir.join(KEY_FILE).is_file() {
         return None;
@@ -88,7 +107,7 @@ pub(super) fn project(
 }
 
 fn load_endpoint(runtime: &Path) -> Result<Endpoint, Error> {
-    let encoded = read_private_profile(&runtime.join(KEY_FILE))?;
+    let encoded = read_private_profile(&workspace(runtime)?.join(KEY_FILE))?;
     let (port, password): (u16, String) =
         serde_json::from_slice(&encoded).map_err(|_| Error::PeerSettings)?;
     if port == 0 || password.is_empty() {
@@ -115,7 +134,8 @@ pub(super) fn set_guard(
     let mut settings = Settings::load(root)?.ok_or(Error::PeerUnavailable)?;
     if guard.is_some()
         && !session.is_some_and(|(profile, dir)| {
-            profile == settings.profile && dir.join(activity::FILE).is_file()
+            profile == settings.profile
+                && workspace(dir).is_ok_and(|dir| dir.join(activity::FILE).is_file())
         })
     {
         return Err(Error::PeerGuardUnavailable);
@@ -268,7 +288,7 @@ pub async fn report(
         .map_err(|_| Error::ControllerUnavailable)?;
     let status = selection(&client, &proxies)
         .map_or_else(|| "no eligible nodes".to_owned(), |p| p.to_string());
-    let link = if link::alive(&state.join("peer.sock")).await {
+    let link = if link::alive(&workspace(state)?.join("peer.sock")).await {
         "ready"
     } else {
         "offline"

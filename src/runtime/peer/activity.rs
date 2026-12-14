@@ -38,7 +38,7 @@ impl Paths {
 pub(crate) type NodePaths = BTreeMap<String, Paths>;
 
 pub(crate) fn read(client: &ApiClient) -> Option<NodePaths> {
-    let path = client.managed_runtime()?.join(FILE);
+    let path = super::workspace(client.managed_runtime()?).ok()?.join(FILE);
     serde_json::from_slice(&super::read_private_profile(&path).ok()?).ok()
 }
 

@@ -234,8 +234,8 @@ impl SessionManager {
         let bridge = runtime.peer.take();
         let api = runtime.api_client(Duration::from_secs(2))?;
         let dir = runtime.runtime_directory().to_path_buf();
-        // Only one transport owner per session, including during live upgrades.
-        let _transport = try_acquire_lock(&dir)?;
+        // Only one owner may serve each private transport endpoint.
+        let _transport = try_acquire_lock(&super::peer::workspace(&dir)?)?;
         write_record(&self.root, &record)?;
         drop(lock);
 
@@ -794,7 +794,7 @@ impl SessionManager {
         use super::peer::Bridge;
         let session = self.active()?.ok_or(RuntimeError::SessionNotRunning)?;
         let dir = &session.record.runtime_dir;
-        let _transport = try_acquire_lock(dir)?;
+        let _transport = try_acquire_lock(&super::peer::workspace(dir)?)?;
         let bridge = Bridge::resume(&self.state_root, dir).await?;
         let api = session.api_client(Duration::from_secs(2))?;
         let owner_exited = async {

@@ -137,7 +137,7 @@ pub async fn inspect(
 }
 
 pub(in crate::runtime) async fn wait_for_endpoint(runtime: &Path) -> Result<(), Error> {
-    let path = runtime.join(KEY_FILE);
+    let path = super::workspace(runtime)?.join(KEY_FILE);
     tokio::time::timeout(Duration::from_secs(8), async {
         while !path.is_file() {
             tokio::time::sleep(Duration::from_millis(100)).await;

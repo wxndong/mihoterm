@@ -29,7 +29,8 @@ executable and core extracted from that exact archive with:
 - `tests/integration/test-subscription.py`;
 - `tests/integration/test-managed-dns.py` (provider DNS, self-references, and safe hot reload);
 - `tests/integration/test-managed-hosts-dns.py` (host aliases, restart, and occupied listener ports);
-- `tests/integration/test-peer.py` (repeat with `--legacy-binary` for in-place pairing);
+- `tests/integration/test-peer.py` (repeat with `--legacy-binary` for in-place pairing
+  and add `--previous-peer` with a v0.2.0 binary to test live handoff);
 - `tests/integration/test-resilience.py`;
 - `tests/integration/test-managed-recovery.py` (also pass `--legacy-binary` when validating
   a staged upgrade from a supported older release).
@@ -48,3 +49,16 @@ Portable builds use Zig 0.16.0 and cargo-zigbuild 0.23.0. Mihomo asset names,
 versions, and SHA-256 values are reviewed in `packaging/mihomo-assets.tsv`.
 Standard data commits and SHA-256 values are reviewed in
 `packaging/geodata-assets.tsv`.
+
+## Upgrading an active v0.2.0 watcher
+
+For a live handoff, keep the previous watcher and desktop running. Before
+starting the new watcher, create owner-only `peer.d` directories in both
+the state directory and the current session's run directory. This isolates
+the new lease, settings, and adapter lock. Never replace a live lock.
+
+Start `mihoterm network watch` with the new binary and pair the same nodes
+from a second desktop process. Confirm the session, listener, selectors
+and held transfers survive. Keep the state directory's `peer.d` for
+subsequent logins. Retire the old processes only after their connections
+drain. Ordinary fresh installs do not need these directories.

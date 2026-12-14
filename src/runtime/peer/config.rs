@@ -63,7 +63,7 @@ impl Settings {
     }
 
     pub fn load(root: &Path) -> Result<Option<Self>, Error> {
-        let path = root.join(FILE);
+        let path = super::workspace(root)?.join(FILE);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -89,11 +89,11 @@ impl Settings {
         if bytes.len() > MAX_SETTINGS_SIZE {
             return Err(Error::PeerSettings);
         }
-        replace_private(&root.join(FILE), &bytes)
+        replace_private(&super::workspace(root)?.join(FILE), &bytes)
     }
 
     pub(super) fn clear(root: &Path) -> Result<(), Error> {
-        match fs::remove_file(root.join(FILE)) {
+        match fs::remove_file(super::workspace(root)?.join(FILE)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(Error::PersistentState),
