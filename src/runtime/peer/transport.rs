@@ -173,20 +173,29 @@ impl Route {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
-    async fn connect(&self, addr: SocketAddr) -> io::Result<UnixStream> {
+    async fn connect(&self, host: &str, port: u16) -> io::Result<UnixStream> {
         let mut wire = link::connect(&self.socket).await?;
         let mut req = vec![5, 1, 0];
-        match addr.ip() {
-            IpAddr::V4(ip) => {
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => {
                 req.push(1);
                 req.extend(ip.octets());
             }
-            IpAddr::V6(ip) => {
+            Ok(IpAddr::V6(ip)) => {
                 req.push(4);
                 req.extend(ip.octets());
             }
+            Err(_) => {
+                let domain = normalize(host);
+                let n = u8::try_from(domain.len()).map_err(|_| denied())?;
+                if n == 0 || !domain.is_ascii() {
+                    return Err(denied());
+                }
+                req.extend([3, n]);
+                req.extend(domain.as_bytes());
+            }
         }
-        req.extend(addr.port().to_be_bytes());
+        req.extend(port.to_be_bytes());
         wire.write_all(&req).await?;
         let mut result = [0; 10];
         wire.read_exact(&mut result).await?;
@@ -205,10 +214,12 @@ impl Route {
         .await??;
         self.plan.refresh(&self.runtime, &self.peer);
         let host = self.plan.routes.allowed.get(&target).ok_or_else(denied)?;
-        let addr = timeout(Duration::from_secs(3), self.resolve(host, target.1)).await??;
+
         let accepted = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         if self.plan.path == NetworkPath::Desktop {
-            if let Ok(Ok(mut wire)) = timeout(Duration::from_secs(2), self.connect(addr)).await {
+            if let Ok(Ok(mut wire)) =
+                timeout(Duration::from_secs(2), self.connect(host, target.1)).await
+            {
                 stream.write_all(&accepted).await?;
                 let _transfer = self.activity.open(target, true);
                 copy_bidirectional(&mut stream, &mut wire).await?;
@@ -216,7 +227,8 @@ impl Route {
             }
             let _ = self.failed.try_send(());
         }
-        // Both paths share the same server-side resolution and protocol.
+        // Only resolve locally when actually dialing from the server.
+        let addr = timeout(Duration::from_secs(3), self.resolve(host, target.1)).await??;
         // No application bytes have been sent. Never replay an open stream.
         let mut direct = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await??;
         direct.set_nodelay(true)?;

@@ -209,7 +209,7 @@ def keepalive(sock):
 
 
 async def physical_connect(address, port, interface):
-    # Numeric public addresses only. No environment proxy or desktop DNS.
+    # Dial the validated numeric result directly, without environment proxies.
     family = socket.AF_INET if address.version == 4 else socket.AF_INET6
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
@@ -299,19 +299,37 @@ class Desktop:
         await writer.drain()
         # The supervisor closes the connection here for an idle heartbeat.
         header = await reader.readexactly(4)
-        if header[:3] != bytes([5, 1, 0]) or header[3] not in (1, 4):
-            raise ValueError("expected numeric TCP CONNECT")
-        addr = ipaddress.ip_address(await reader.readexactly(4 if header[3] == 1 else 16))
-        port = struct.unpack("!H", await reader.readexactly(2))[0]
-        if (
-            not addr.is_global
-            or addr.is_multicast
-            or addr.is_reserved
-            or not port
-            or getattr(addr, "ipv4_mapped", None) is not None
+        if header[:3] != bytes([5, 1, 0]) or header[3] not in (1, 3, 4):
+            raise ValueError("expected TCP CONNECT")
+        if header[3] == 3:
+            length = (await reader.readexactly(1))[0]
+            host = (await reader.readexactly(length)).decode("ascii")
+            if len(host) > 253 or "." not in host or not all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in host.split(".")
+            ):
+                raise ValueError("invalid upstream name")
+            port = struct.unpack("!H", await reader.readexactly(2))[0]
+            answers = await asyncio.get_running_loop().getaddrinfo(
+                host + ".", port, type=socket.SOCK_STREAM, family=socket.AF_INET
+            )
+            addresses = list(dict.fromkeys(ipaddress.ip_address(a[4][0]) for a in answers))
+        else:
+            addresses = [ipaddress.ip_address(await reader.readexactly(4 if header[3] == 1 else 16))]
+            port = struct.unpack("!H", await reader.readexactly(2))[0]
+        if not port or not addresses or any(
+            not addr.is_global or addr.is_multicast or addr.is_reserved
+            or addr.is_link_local or addr.is_loopback or getattr(addr, "ipv4_mapped", None)
+            or addr in ipaddress.ip_network("198.18.0.0/15")
+            for addr in addresses
         ):
             raise ValueError("public endpoints only")
-        return await physical_connect(addr, port, self.interface)
+        for addr in addresses[:3]:
+            try:
+                return await physical_connect(addr, port, self.interface)
+            except OSError:
+                continue
+        raise OSError("desktop node unreachable")
 
     async def handle(self, reader, writer):
         self.clients += 1

@@ -119,7 +119,76 @@ impl Bridge {
         tokio::select! {
             () = self.monitor(runtime, &control, state, failures) => (),
             () = super::guard::monitor(&self.root, runtime, &client, receiver.clone()) => (),
+            () = self.check_https(&client, receiver.clone(), failed.clone(), &control) => (),
             () = self.serve(&client, receiver, failed, runtime) => (),
+        }
+    }
+
+    // The SSH heartbeat cannot detect an upstream that accepts TCP but
+    // stalls during TLS. Keep actual requests outside the accept loop.
+    async fn check_https(
+        &self,
+        client: &ApiClient,
+        state: watch::Receiver<Plan>,
+        failed: mpsc::Sender<()>,
+        control: &Path,
+    ) {
+        let mut index = 0usize;
+        loop {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let plan = state.borrow().clone();
+            if plan.path != NetworkPath::Desktop {
+                continue;
+            }
+            let paths = self.activity.snapshot(&plan.routes.nodes);
+            let active: Vec<_> = paths
+                .iter()
+                .filter(|(name, path)| {
+                    // A loopback-only proxy cannot be a public desktop egress.
+                    let target = &plan.routes.nodes[*name];
+                    !target
+                        .0
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+                        && (paths.len() == 1 || matches!(path.label(), "Desktop" | "Both"))
+                })
+                .collect();
+            if active.is_empty() {
+                continue;
+            }
+            let (node, _) = active[index % active.len()];
+            index = index.wrapping_add(1);
+            let mut ok = false;
+            for (url, expected) in [
+                ("https://www.gstatic.com/generate_204", "204"),
+                ("https://github.com/robots.txt", "200"),
+            ] {
+                let Ok(target) = crate::probe::ProbeTarget::new("Peer HTTPS", url, expected, 1800)
+                else {
+                    continue;
+                };
+                if client.probe_delay(node, &target).await.is_ok() {
+                    ok = true;
+                    break;
+                }
+            }
+            let stale = {
+                let current = state.borrow();
+                current.path != NetworkPath::Desktop || current.revision != plan.revision
+            };
+            if stale {
+                continue;
+            }
+            let report = serde_json::json!({"node":node,"ok":ok,"unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()});
+            let _ = replace_private(
+                &control.join("peer-health.json"),
+                report.to_string().as_bytes(),
+            );
+            if !ok {
+                let _ = failed.try_send(());
+            } else {
+                tokio::time::sleep(Duration::from_secs(52)).await;
+            }
         }
     }
 

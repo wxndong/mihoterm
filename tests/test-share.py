@@ -163,6 +163,22 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                     await desktop.open(data(b"\x05\x01\x00" + req + b"\x01\xbb"), Output())
         connect.assert_not_called()
 
+    async def test_desktop_resolves_node_and_rejects_private_and_fake_answers(self):
+        host = b"entry.example"
+        packet = bytes([5,1,0,5,1,0,3,len(host)]) + host + bytes([1,187])
+        desktop = share.Desktop()
+        desktop.interface = "en1"
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", new_callable=AsyncMock) as dns, patch.object(share, "physical_connect") as connect:
+            for bad in ["127.0.0.1", "198.18.3.1", "10.1.2.3", "169.254.169.254"]:
+                dns.return_value = [(2,1,6,"",(bad,443))]
+                with self.assertRaises(ValueError):
+                    await desktop.open(data(packet), Output())
+            connect.assert_not_called()
+            dns.return_value = [(2,1,6,"",("1.1.1.1",443))]
+            await desktop.open(data(packet), Output())
+            self.assertEqual(dns.await_args.args[0], "entry.example.")
+            connect.assert_awaited_once_with(ipaddress.ip_address("1.1.1.1"),443,"en1")
+
     async def test_forward_only_numeric_public_endpoint(self):
         desktop = share.Desktop()
         desktop.interface = "en1"
