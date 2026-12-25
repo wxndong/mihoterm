@@ -321,7 +321,17 @@ fn ensure_private_directory(path: &Path) -> Result<(), ProfileError> {
         .map_err(|_| ProfileError::StorageInitialization)
 }
 
-fn acquire_lock(root: &Path) -> Result<File, ProfileError> {
+struct ProfileLock(File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent fork may briefly retain another descriptor until exec.
+        // End the critical section here even if ours is not the last close.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn acquire_lock(root: &Path) -> Result<ProfileLock, ProfileError> {
     ensure_private_directory(root)?;
     let path = root.join(LOCK_FILE);
     let file = OpenOptions::new()
@@ -335,7 +345,7 @@ fn acquire_lock(root: &Path) -> Result<File, ProfileError> {
     fs::set_permissions(root.join(LOCK_FILE), fs::Permissions::from_mode(0o600))
         .map_err(|_| ProfileError::StorageInitialization)?;
     match FileExt::try_lock(&file) {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(ProfileLock(file)),
         Err(TryLockError::WouldBlock) => Err(ProfileError::Busy),
         Err(TryLockError::Error(_)) => Err(ProfileError::Storage),
     }
@@ -532,6 +542,26 @@ mod tests {
 
     use super::{ProfileStore, SUBSCRIPTION_USER_AGENT};
     use crate::profile::{ProfileError, ProfileSource};
+
+    #[test]
+    fn a_duplicate_descriptor_cannot_extend_the_profile_lock() {
+        let base = temporary_directory();
+        let guard = super::acquire_lock(&base).unwrap();
+        let duplicate = guard.0.try_clone().unwrap();
+        assert!(matches!(
+            super::acquire_lock(&base),
+            Err(ProfileError::Busy)
+        ));
+        drop(guard);
+        let next = super::acquire_lock(&base).unwrap();
+        drop(duplicate);
+        assert!(matches!(
+            super::acquire_lock(&base),
+            Err(ProfileError::Busy)
+        ));
+        drop(next);
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn subscription_user_agent_requests_mihomo_yaml() {

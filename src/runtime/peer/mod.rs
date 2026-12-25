@@ -1,5 +1,5 @@
 //! A peer changes how a server reaches a subscribed node, never the exit node.
-//! The companion receives a numeric endpoint and the node protocol's bytes.
+//! The companion receives the upstream hostname or IP and the node protocol's bytes.
 //! It does not receive the subscription or act as the application's proxy.
 pub(crate) mod activity;
 mod config;
@@ -307,6 +307,25 @@ pub async fn report(
         "Network | {} | prefer {preference} | link {link} | new upstream connections via {status} | {scope}",
         settings.profile
     );
+    if let Some(dir) = client.managed_runtime().and_then(|r| workspace(r).ok())
+        && let Ok(bytes) = read_private_profile(&dir.join("peer-health.json"))
+        && let Ok(last) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let (Some(node), Some(ok), Some(ts)) = (
+            last["node"].as_str(),
+            last["ok"].as_bool(),
+            last["unix"].as_u64(),
+        )
+    {
+        let age = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_sub(ts);
+        message.push_str(&format!(
+            " | last desktop HTTPS {node}: {} ({age}s ago)",
+            if ok { "ok" } else { "failed" }
+        ));
+    }
     if let Some(guard) = settings.guard {
         message.push_str(&format!(
             " | idle guard: {} → {} ({}s)",

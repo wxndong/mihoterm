@@ -67,7 +67,22 @@ Old and new paths can coexist while existing requests finish.
 
 The desktop connects to the node over its physical interface. It does
 not send the server's proxy traffic through the desktop proxy again.
-A missed heartbeat changes routing for new connections only.
+Upgrade both components together. After applying the server profile’s
+host aliases, the adapter sends the enrolled upstream hostname over SSH.
+The desktop uses its system IPv4 resolver and checks the answers before
+dialing a public address. Numeric endpoints keep their original address.
+A failed desktop setup or a server-side dial uses the server resolver.
+The server still chooses the rule and node. No IP is pinned.
+
+Run `mihoterm network status` to distinguish the SSH heartbeat from the
+last HTTPS result and its age. For a single selected upstream, the watcher
+checks HTTPS even when idle. For multiple nodes it samples active desktop
+routes in rotation. It expects 204 from www.gstatic.com/generate_204 and
+tries github.com/robots.txt (200) on failure. Successful checks run about
+once a minute and use a small amount of proxy traffic. If both fail, new
+connections temporarily use the server path across the lending group.
+After a 15-second cooldown and two good heartbeats the desktop is retried.
+Existing streams are never replayed. A probe cannot certify a long stream.
 
 ## Idle guard
 
