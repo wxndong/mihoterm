@@ -173,32 +173,79 @@ impl Observer {
     }
 }
 
-// Independent from the listener and SSH heartbeat. Without a policy there
-// is no controller polling. Never replay bytes or change any selector.
+// Read-only early warning for requests with uploads but no reply. A slow
+// origin alone must never cause a socket to be closed or a selector to move.
+#[derive(Default)]
+struct Pending(BTreeMap<String, (u64, u8)>);
+
+impl Pending {
+    fn observe(&mut self, plan: &Plan, rows: &[Connection]) -> Option<String> {
+        let previous = std::mem::take(&mut self.0);
+        let mut warning = None;
+        for c in rows {
+            let Some(node) = c.chains.first() else {
+                continue;
+            };
+            if c.metadata.network != "tcp"
+                || c.metadata.kind.eq_ignore_ascii_case("inner")
+                || c.upload == 0
+                || c.download != 0
+                || !plan.routes.pools.contains(node)
+            {
+                continue;
+            }
+            let count = previous
+                .get(&c.id)
+                .filter(|(up, _)| *up == c.upload)
+                .map_or(1, |(_, n)| n.saturating_add(1));
+            if count == 3 {
+                warning = Some(node.clone())
+            }
+            self.0.insert(c.id.clone(), (c.upload, count));
+        }
+        warning
+    }
+}
+
+// Independent from the listener and SSH heartbeat. Only the explicit
+// idle policy below is authorized to close an application connection.
 pub(super) async fn monitor(
     root: &Path,
     runtime: &Path,
     client: &ApiClient,
     state: watch::Receiver<Plan>,
+    feedback: tokio::sync::mpsc::Sender<super::progress::Signal>,
 ) {
     let mut timer = tokio::time::interval(CHECK_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut observer: Option<Observer> = None;
+    let mut pending = Pending::default();
     loop {
         timer.tick().await;
         let plan = state.borrow().clone();
-        let Some(guard) = plan.guard.as_ref().filter(|_| !plan.routes.is_empty()) else {
-            observer = None;
-            continue;
-        };
-        if observer.as_ref().is_some_and(|o| &o.guard != guard) {
+        let watch_pool = plan.path == super::NetworkPath::Desktop && !plan.routes.pools.is_empty();
+        let policy = plan.guard.as_ref().filter(|_| !plan.routes.is_empty());
+        if !watch_pool {
+            pending.0.clear();
+        }
+        if policy.is_none() || observer.as_ref().is_some_and(|o| Some(&o.guard) != policy) {
             observer = None;
         }
-        let active = observer.get_or_insert_with(|| Observer::new(guard.clone()));
+        if !watch_pool && policy.is_none() {
+            continue;
+        }
         let Ok(response) = client.connections().await else {
-            active.samples.clear();
+            observer = None;
+            pending.0.clear();
             continue;
         };
+        if watch_pool && let Some(node) = pending.observe(&plan, &response.connections) {
+            let _ = feedback.try_send(super::progress::Signal::Pending(node));
+        }
+        let Some(guard) = policy else {
+            continue;
+        };
+        let active = observer.get_or_insert_with(|| Observer::new(guard.clone()));
         if let Some(id) = active.observe(&plan, &response.connections, Instant::now())
             && active.confirm(&id, &plan, client).await
             && active.guard.is_current(root)
@@ -206,6 +253,7 @@ pub(super) async fn monitor(
         {
             match client.close_connection(&id).await {
                 Ok(()) => {
+                    let _ = feedback.try_send(super::progress::Signal::Guard);
                     eprintln!("mihoterm: idle guard released one connection for application retry")
                 }
                 Err(_) => {
@@ -220,6 +268,23 @@ pub(super) async fn monitor(
 mod tests {
     use super::*;
     use crate::mihomo::ConnectionMetadata;
+
+    #[test]
+    fn unanswered_upload_requests_one_recheck_without_closing() {
+        let (_, mut plan, mut c) = fixture();
+        plan.routes.pools = std::collections::BTreeSet::from(["One".to_owned()]).into();
+        let mut pending = Pending::default();
+        c.download = 0;
+        for hit in [false, false, true, false] {
+            assert_eq!(
+                pending.observe(&plan, std::slice::from_ref(&c)).is_some(),
+                hit
+            );
+        }
+        c.download = 1;
+        assert_eq!(pending.observe(&plan, &[c]), None);
+        assert!(pending.0.is_empty());
+    }
 
     fn fixture() -> (Observer, Plan, Connection) {
         let mut guard = IdleGuard::new("client".into(), "chat.test".into(), 6);

@@ -2,7 +2,7 @@
 //! session. The policy monitor and the accept loop progress independently.
 use super::{
     ApiClient, Endpoint, Error, KEY_FILE, NetworkPath, PATH_FILE, Preference, Settings, activity,
-    check_capture, link, transport,
+    check_capture, link, progress::Signal, recovery::Scores, transport,
 };
 use crate::runtime::{process::random_hex, session::replace_private};
 use secrecy::{ExposeSecret, SecretString};
@@ -118,7 +118,7 @@ impl Bridge {
         // A blocked heartbeat or controller query cannot block new TCP accepts.
         tokio::select! {
             () = self.monitor(runtime, &control, state, failures, &client) => (),
-            () = super::guard::monitor(&self.root, runtime, &client, receiver.clone()) => (),
+            () = super::guard::monitor(&self.root, runtime, &client, receiver.clone(),failed.clone()) => (),
             () = self.serve(&client, receiver, failed, runtime) => (),
         }
     }
@@ -128,7 +128,7 @@ impl Bridge {
         runtime: &Path,
         control: &Path,
         state: watch::Sender<Plan>,
-        mut failures: mpsc::Receiver<()>,
+        mut failures: mpsc::Receiver<Signal>,
         client: &ApiClient,
     ) {
         let mut poll = tokio::time::interval(CHECK_INTERVAL);
@@ -139,7 +139,8 @@ impl Bridge {
         let mut reconciled = Instant::now();
         let mut paths = None;
         let mut checks = JoinSet::new();
-        let mut standby = JoinSet::new();
+        let mut reserve = JoinSet::new();
+        let mut warmed = Instant::now();
         let mut focus: Option<String> = None;
         let mut index = 0usize;
         let mut enabled = false;
@@ -156,7 +157,7 @@ impl Bridge {
                     if changed || enabled != requested {
                         health = Health::default();
                         focus = None;
-                        standby.abort_all();
+                        reserve.abort_all();
                         checks.abort_all();
                         enabled = requested;
                         let _ = fs::remove_file(control.join("peer-health.json"));
@@ -166,37 +167,45 @@ impl Bridge {
                     let current = self.activity.snapshot(&plan.routes.nodes);
                     let alive = enabled && !plan.routes.is_empty() && link::alive(&self.socket).await;
                     if !alive {
+                        reserve.abort_all();
                         checks.abort_all();
                     }
                     let ready = health.observe(alive);
                     let candidate = plan.candidate(&current, index);
                     plan.path = if !enabled {
                         NetworkPath::Server
-                    } else if ready && (candidate.is_none() || health.admitted) {
+                    } else if ready && (health.admitted || (candidate.is_none() && health.due())) {
                         NetworkPath::Desktop
                     } else {
                         NetworkPath::Fallback
                     };
-                    if ready && checks.is_empty() && health.due()
-                        && let Some(node) = focus.clone().or(candidate)
+                    let target = focus.clone().or(candidate);
+                    if ready && checks.is_empty() && reserve.is_empty() && health.due()
+                        && let Some(node) = target.clone()
                     {
-                        // Prime fallback independently. A slow server must not
-                        // block desktop admission or the SSH heartbeat.
-                        if standby.is_empty() && plan.routes.pools.contains(&node) {
-                            let api = client.clone();
-                            let name = node.clone();
-                            standby.spawn(async move {
-                                let [home,_] = super::pool::members(&name);
-                                super::recovery::probe_pool(&api,&name,&home,None).await
-                            });
-                        }
+                        warmed = Instant::now();
                         let socket = self.socket.clone();
                         let dir = runtime.to_owned();
                         let snapshot = plan.clone();
-                        let api=client.clone();
+                        let api = client.clone();
                         checks.spawn(async move {
-                            let ok = super::recovery::check(&dir, &socket, &snapshot, &node,&api).await;
-                            (node, ok, snapshot.is_current(&dir))
+                            let scores = super::recovery::check(&dir, &socket, &snapshot, &node, &api).await;
+                            (node, scores, snapshot.is_current(&dir))
+                        });
+                    }
+                    // Replenish the active server pool even when desktop
+                    // recovery is deliberately paused. Never touch the
+                    // draining client or count these as admission checks.
+                    if ready && plan.path == NetworkPath::Fallback
+                        && checks.is_empty() && reserve.is_empty()
+                        && health.reserve_due(warmed.elapsed())
+                        && let Some(node) = target.filter(|n| plan.routes.pools.contains(n))
+                    {
+                        let api = client.clone();
+                        warmed = Instant::now();
+                        reserve.spawn(async move {
+                            let [home, _] = super::pool::members(&node);
+                            super::recovery::probe_pool(&api, &node, &home, None).await
                         });
                     }
                     if paths.as_ref() != Some(&current)
@@ -206,26 +215,34 @@ impl Bridge {
                         paths = Some(current);
                     }
                 }
-                _ = standby.join_next(), if !standby.is_empty() => continue,
-                Some(()) = failures.recv() => {
-                    if plan.path == NetworkPath::Desktop {
-                        health.backoff();
-                        checks.abort_all();
-                        plan.path = NetworkPath::Fallback;
+                _ = reserve.join_next(), if !reserve.is_empty() => continue,
+                Some(signal) = failures.recv() => {
+                    if plan.path == NetworkPath::Desktop && plan.is_current(runtime) {
+                        if let Signal::Pending(node) = &signal {
+                            if !plan.routes.pools.contains(node) { continue; }
+                            if focus.is_none() { focus = Some(node.clone()); }
+                        }
+                        health.feedback(&signal);
+                        if !health.admitted && signal == Signal::Dial && !health.due() {
+                            checks.abort_all();
+                            plan.path = NetworkPath::Fallback;
+                        }
                     }
                 }
-                Some(Ok((node, ok, true))) = checks.join_next(), if !checks.is_empty() => {
+                Some(Ok((node, scores, true))) = checks.join_next(), if !checks.is_empty() => {
                     if !enabled || !health.link_ready() || !plan.is_current(runtime) {
                         continue;
                     }
-                    health.result(ok);
+                    let ok = scores.desktop > 0;
+                    health.evaluate(scores);
                     let report = serde_json::json!({
-                        "node": node, "ok": ok,
+                        "node": node, "ok": ok, "desktop": scores.desktop, "server": scores.server,
+                        "elapsed_ms":scores.elapsed_ms, "admitted":health.admitted,
                         "unix": std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
                     });
                     let _ = replace_private(&control.join("peer-health.json"), report.to_string().as_bytes());
-                    if health.admitted && ok {
+                    if health.admitted && ok && health.failures == 0 {
                         focus = None;
                         index = index.wrapping_add(1);
                     } else {
@@ -267,7 +284,7 @@ impl Bridge {
         &self,
         client: &ApiClient,
         state: watch::Receiver<Plan>,
-        failed: mpsc::Sender<()>,
+        failed: mpsc::Sender<Signal>,
         runtime: &Path,
     ) {
         let mut tasks = JoinSet::new();
@@ -378,6 +395,8 @@ struct Health {
     admitted: bool,
     level: u8,
     retry: Option<Instant>,
+    standby: Option<(Instant, u8)>,
+    drain: Option<Instant>,
 }
 impl Health {
     fn link_ready(&self) -> bool {
@@ -397,7 +416,40 @@ impl Health {
         }
         self.link_ready()
     }
+    fn feedback(&mut self, signal: &Signal) {
+        let standby_down = self
+            .standby
+            .is_some_and(|(at, n)| n == 0 && at.elapsed() < Duration::from_secs(45));
+        if *signal == Signal::Dial && !standby_down {
+            self.backoff();
+        } else {
+            // An expired application guard may be an unrelated slow origin.
+            // Expedite matched probes rather than rotating on that alone.
+            self.retry = None;
+        }
+    }
+    fn evaluate(&mut self, scores: Scores) {
+        self.standby = scores.server.map(|n| (Instant::now(), n));
+        if self.admitted && scores.server == Some(0) && scores.desktop == 0 {
+            // Neither path is verified. Keep the live path until a better
+            // alternative exists. Loss of SSH still overrides this decision.
+            self.retry = Some(Instant::now() + Duration::from_secs(3));
+            return;
+        }
+        let prefer_server = scores.server.is_some_and(|n| n > scores.desktop);
+        let previously_admitted = self.admitted;
+        self.result(scores.desktop > 0 && !prefer_server);
+        if previously_admitted && !self.admitted && prefer_server {
+            self.drain = Some(Instant::now() + super::pool::DRAIN);
+        }
+    }
+    fn reserve_due(&self, elapsed: Duration) -> bool {
+        !self.admitted && !self.due() && elapsed >= Duration::from_secs(12)
+    }
     fn due(&self) -> bool {
+        if self.drain.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
         self.retry.is_none_or(|t| Instant::now() >= t)
     }
     fn backoff(&mut self) {
@@ -431,6 +483,50 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matched_checks_quarantine_only_after_repeated_asymmetry() {
+        let mut h = Health::default();
+        h.result(true);
+        h.result(true);
+        let weak = Scores {
+            desktop: 1,
+            server: Some(2),
+            elapsed_ms: 80,
+        };
+        h.evaluate(weak);
+        assert!(h.admitted);
+        h.evaluate(weak);
+        assert!(!h.admitted && h.drain.is_some());
+        assert!(!h.reserve_due(Duration::from_secs(11)));
+        assert!(h.reserve_due(Duration::from_secs(12)));
+        assert!(!h.due());
+        h.observe(false);
+        h.observe(true);
+        h.observe(true);
+        assert!(!h.due());
+    }
+    #[test]
+    fn dial_failure_respects_known_bad_standby() {
+        let mut h = Health::default();
+        h.result(true);
+        h.result(true);
+        h.evaluate(Scores {
+            desktop: 0,
+            server: Some(0),
+            elapsed_ms: 1800,
+        });
+        h.feedback(&Signal::Dial);
+        assert!(h.admitted && h.due());
+        h.evaluate(Scores {
+            desktop: 2,
+            server: Some(2),
+            elapsed_ms: 100,
+        });
+        h.feedback(&Signal::Guard);
+        assert!(h.admitted && h.due());
+        h.feedback(&Signal::Dial);
+        assert!(!h.admitted);
+    }
     #[test]
     fn heartbeat_never_overrides_https() {
         let mut h = Health::default();

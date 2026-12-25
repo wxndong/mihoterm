@@ -10,6 +10,10 @@ use secrecy::ExposeSecret;
 use serde_json::json;
 use yaml_serde::{Mapping, Value};
 
+const IDLE: u64 = 45;
+const SWEEP: u64 = 8;
+pub(super) const DRAIN: std::time::Duration = std::time::Duration::from_secs(IDLE + SWEEP + 5);
+
 pub(crate) const PREFIX: &str = "MihoTerm.Pool.";
 pub(super) const HOME: &str = "MihoTerm.Pool.Home";
 pub(super) const DESK: &str = "MihoTerm.Pool.Desk";
@@ -69,11 +73,11 @@ pub(super) fn install(root: &mut Mapping, peer: &Endpoint, nodes: Vec<Value>) ->
         let mut payload = Vec::new();
         for (id, path) in members(name).into_iter().zip([HOME, DESK]) {
             let mut leaf = node.clone();
-            // The core releases idle connections at its next sweep. Keep one
-            // warm interval across normal 30-second health checks.
-            if leaf["idle-session-timeout"].as_u64().unwrap_or(30) < 60 {
-                leaf["idle-session-timeout"] = 60.into();
-            }
+            // Bound the native sweep so a quarantined pool can drain without
+            // closing ongoing streams. Never pin a stale minimum idle count.
+            leaf["idle-session-timeout"] = IDLE.into();
+            leaf["idle-session-check-interval"] = SWEEP.into();
+            leaf["min-idle-session"] = 0.into();
             leaf["name"] = id.into();
             leaf["dialer-proxy"] = path.into();
             payload.push(leaf);

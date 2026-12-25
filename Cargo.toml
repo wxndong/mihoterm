@@ -1,6 +1,6 @@
 [package]
 name = "mihoterm"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.89"
 description = "A tiny, fast, keyboard-first TUI for Mihomo on Linux."

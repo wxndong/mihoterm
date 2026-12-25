@@ -167,7 +167,7 @@ pub(super) struct Route {
     pub runtime: PathBuf,
     pub client: ApiClient,
     pub activity: Activity,
-    pub failed: mpsc::Sender<()>,
+    pub failed: mpsc::Sender<super::progress::Signal>,
 }
 
 // Probe the physical leg, not the loopback SOCKS connection. An idle but
@@ -280,6 +280,7 @@ impl Route {
         self.plan.refresh(&self.runtime, &self.peer);
         let host = self.plan.routes.allowed.get(&target).ok_or_else(denied)?;
 
+        let started = std::time::Instant::now();
         let accepted = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         if leg == Leg::Desktop && self.plan.path == NetworkPath::Server {
             return Err(denied());
@@ -296,23 +297,46 @@ impl Route {
                 stream.write_all(&accepted).await?;
                 let _dial = (leg == Leg::Desktop).then(|| self.plan.routes.opened(&target, ticket));
                 let _transfer = self.activity.open(target, true);
+                if leg == Leg::Desktop {
+                    return super::progress::relay(
+                        stream,
+                        wire,
+                        started,
+                        self.plan.path == NetworkPath::Desktop,
+                        &self.failed,
+                    )
+                    .await;
+                }
                 copy_bidirectional(&mut stream, &mut wire).await?;
                 return Ok(());
+            }
+            if self.plan.path == NetworkPath::Desktop {
+                let _ = self.failed.try_send(super::progress::Signal::Dial);
             }
             if leg == Leg::Desktop {
                 return Err(io::ErrorKind::ConnectionRefused.into());
             }
-            let _ = self.failed.try_send(());
         }
         // Only resolve locally when actually dialing from the server.
         let addr = timeout(Duration::from_secs(3), self.resolve(host, target.1)).await??;
         // No application bytes have been sent. Never replay an open stream.
+        let resolved = std::time::Instant::now();
         let mut direct = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await??;
         direct.set_nodelay(true)?;
         // Failure to tune optional socket settings must not break a healthy route.
         let _ = keepalive(&direct);
         stream.write_all(&accepted).await?;
         let _transfer = self.activity.open(target, false);
+        if leg == Leg::Server {
+            if super::progress::tracing() {
+                eprintln!(
+                    "mihoterm: server DNS {}ms TCP {}ms",
+                    resolved.duration_since(started).as_millis(),
+                    resolved.elapsed().as_millis()
+                );
+            }
+            return super::progress::relay(stream, direct, started, false, &self.failed).await;
+        }
         copy_bidirectional(&mut stream, &mut direct).await?;
         Ok(())
     }

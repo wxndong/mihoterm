@@ -47,16 +47,32 @@ class Relay(socketserver.StreamRequestHandler):
             if not req:
                 return
             assert req == b"\x05\x01\x00\x01" + socket.inet_aton(LOCAL) + struct.pack("!H", s.port)
+            if s.reject.is_set():
+                return  # CONNECT refused, heartbeat remains healthy
             self.wfile.write(b"\x05\x00\x00\x01" + bytes(6))
+            if s.blackhole.is_set():
+                s.silent.set()
+                self.connection.settimeout(7)
+                try:
+                    while self.connection.recv(65536):
+                        pass
+                except ConnectionResetError:
+                    pass
+                s.evicted.set()
+                return
         with socket.create_connection(s.upstream, timeout=5) as out:
             s.dials += 1
+            if s.address_family == socket.AF_UNIX:
+                s.latest = self.connection
             while True:
-                ready, _, _ = select.select([self.connection, out], [], [], 45)
+                ready, _, _ = select.select([self.connection, out], [], [], 125)
                 if not ready:
                     return
                 for src in ready:
                     block = src.recv(65536)
                     if not block:
+                        if s.address_family == socket.AF_UNIX and s.marked is self.connection:
+                            s.drained.set()
                         return
                     (out if src is self.connection else self.connection).sendall(block)
 
@@ -151,6 +167,12 @@ def main(base, binary, core):
         desktop = listen(socketserver.ThreadingUnixStreamServer(str(state / (nonce + ".sock")), Relay))
         desktop.port = server.server_address[1]
         desktop.offline = threading.Event()
+        desktop.reject = threading.Event()
+        desktop.marked = None
+        desktop.drained = threading.Event()
+        desktop.blackhole = threading.Event()
+        desktop.silent = threading.Event()
+        desktop.evicted = threading.Event()
         desktop.upstream = server.upstream
         # Do not allow manual selection of the private desktop leg.
         hidden = "MihoTerm.Pool." + hashlib.sha256(b"Edge").hexdigest() + ".Desktop"
@@ -184,6 +206,37 @@ def main(base, binary, core):
             ping(held)
         time.sleep(0.2)
         burst((1, 1))
+        with stream() as sibling:
+            ping(sibling)
+            desktop.blackhole.set()
+            with stream() as broken:
+                broken.write(b"unanswered\n")
+                assert desktop.silent.wait(2)
+                assert desktop.evicted.wait(4.8), "unresponsive physical wire survived"
+            desktop.blackhole.clear()
+            ping(sibling)
+            print("PASS silent wire evicted while sibling remained live", flush=True)
+            desktop.reject.set()
+            with stream() as refused:
+                refused.write(b"refused\n")
+                wait(lambda: "via server" in run("network", "status"), seconds=4)
+            ping(sibling)
+            desktop.reject.clear()
+            with stream() as backup:
+                ping(backup)
+            wait(lambda: "via desktop" in run("network", "status"), seconds=24)
+            ping(sibling)
+            print("PASS CONNECT failure with healthy SSH, fallback and return", flush=True)
+            with stream() as idle:
+                ping(idle)
+                desktop.marked = desktop.latest
+            count = desktop.dials
+            assert desktop.drained.wait(58), "native idle sweep did not retire the wire"
+            ping(sibling)
+            with stream() as fresh:
+                ping(fresh)
+            assert desktop.dials == count + 1
+            print("PASS native cleanup replaced idle wire and preserved busy sibling", flush=True)
 
 
 if __name__ == "__main__":

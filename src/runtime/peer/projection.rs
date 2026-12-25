@@ -264,10 +264,14 @@ rules: [ 'DOMAIN,example.test,DIRECT', 'MATCH,Nested' ]
             let mut leaf = projected["proxy-providers"][provider.as_str()]["payload"][i].clone();
             assert_eq!(leaf["dialer-proxy"], *path);
             assert_eq!(leaf["name"].as_str(), Some(ids[i].as_str()));
-            assert_eq!(leaf["idle-session-timeout"], 60);
-            leaf.as_mapping_mut()
-                .unwrap()
-                .remove("idle-session-timeout");
+            for (key, value) in [
+                ("idle-session-timeout", 45),
+                ("idle-session-check-interval", 8),
+                ("min-idle-session", 0),
+            ] {
+                assert_eq!(leaf[key], value);
+                leaf.as_mapping_mut().unwrap().remove(key);
+            }
             leaf["name"] = "Edge".into();
             leaf.as_mapping_mut().unwrap().remove("dialer-proxy");
             assert_eq!(leaf, base["proxies"][0]);

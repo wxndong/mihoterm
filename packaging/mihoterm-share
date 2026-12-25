@@ -255,6 +255,7 @@ class Desktop:
         self.limit = limit
         self.tickets = {}
         self.ranking = {}
+        self.diagnostics = False
 
     def feedback(self, ticket, ok):
         item = self.tickets.pop(ticket, None)
@@ -339,9 +340,12 @@ class Desktop:
             ):
                 raise ValueError("invalid upstream name")
             port = struct.unpack("!H", await reader.readexactly(2))[0]
+            dns_start = time.monotonic()
             answers = await asyncio.get_running_loop().getaddrinfo(
                 host + ".", port, type=socket.SOCK_STREAM, family=socket.AF_INET
             )
+            if self.diagnostics:
+                log(f"Node DNS {1000 * (time.monotonic() - dns_start):.0f}ms")
             addresses = list(dict.fromkeys(ipaddress.ip_address(a[4][0]) for a in answers))
         else:
             addresses = [ipaddress.ip_address(await reader.readexactly(4 if header[3] == 1 else 16))]
@@ -358,10 +362,13 @@ class Desktop:
             addresses = self.candidates(key, addresses)
         for addr in addresses[:3]:
             try:
+                dial_start = time.monotonic()
                 pair = await asyncio.wait_for(
                     physical_connect(addr, port, self.interface),
                     1.5 / min(len(addresses), 3)
                 )
+                if self.diagnostics:
+                    log(f"Node TCP {1000 * (time.monotonic() - dial_start):.0f}ms")
                 ticket = bytes(6)
                 if key:
                     ticket = secrets.token_bytes(6)
@@ -551,6 +558,8 @@ async def confirm_path(args, host):
 async def run(args):
     limit = TransferLimit(args.limit_mib * MIB) if args.limit_mib is not None else None
     desktops = {host: Desktop(limit) for host in args.hosts}
+    for desktop in desktops.values():
+        desktop.diagnostics = args.diagnostics
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     # Windows ProactorEventLoop uses asyncio.run's Ctrl-C handling.
@@ -923,6 +932,7 @@ def parse_args(argv=None):
     )
     p.add_argument("hosts", nargs="*", help="trusted SSH account or host alias")
     p.add_argument("--remote-bin", default="mihoterm", help="remote command or absolute path")
+    p.add_argument("--diagnostics", action="store_true", help="show foreground DNS and TCP timings without endpoint addresses")
     p.add_argument("--interface", help="physical egress interface, defaults to the SSH interface")
     p.add_argument(
         "--limit-mib",

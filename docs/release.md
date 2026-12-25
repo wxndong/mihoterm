@@ -57,7 +57,8 @@ For a live upgrade from v0.2.1 or the v0.2.2 preview, follow the procedure
 below using `peer-v2.d` in place of `peer.d` for the new watcher. Create
 both private directories before starting it. If the running watcher already
 owns `peer-v2.d`, use `peer-pools.d` for this handoff. Leave the older directories
-and watchers in place until transfers finish. Fresh installs need neither.
+and watchers in place until transfers finish. From a live v0.2.2 watcher
+using `peer-pools.d`, stage the new watcher in `peer-recovery.d` instead. Fresh installs need neither.
 
 ## Upgrading an active v0.2.0 watcher
 

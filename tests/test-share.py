@@ -46,6 +46,10 @@ def data(block):
 
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    def test_diagnostics_are_opt_in(self):
+        self.assertFalse(share.parse_args(["host"]).diagnostics)
+        self.assertTrue(share.parse_args(["host", "--diagnostics"]).diagnostics)
+
     async def test_default_run_has_independent_unlimited_counters(self):
         args = share.parse_args(["compute", "gpu02"])
         self.assertIsNone(args.limit_mib)
