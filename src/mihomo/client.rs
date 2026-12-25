@@ -102,6 +102,28 @@ impl ApiClient {
     }
 
     pub async fn proxies(&self) -> Result<ProxiesResponse, ApiError> {
+        let mut response = self.raw_proxies().await?;
+        if self.managed_runtime().is_some() {
+            crate::runtime::peer::pool::public_view(&mut response);
+        }
+        Ok(response)
+    }
+
+    /// Avoid exposing generated selectors to the CLI or saving them as policy.
+    pub async fn is_peer_selector(&self, group: &str) -> Result<bool, ApiError> {
+        if self.managed_runtime().is_none() {
+            return Ok(false);
+        }
+        let raw = self.raw_proxies().await?;
+        Ok(crate::runtime::peer::selection(self, &raw).is_some()
+            && (group == crate::runtime::peer::TRANSPORT
+                || raw
+                    .proxies
+                    .get(group)
+                    .is_some_and(|p| crate::runtime::peer::pool::internal(group, p))))
+    }
+
+    pub(crate) async fn raw_proxies(&self) -> Result<ProxiesResponse, ApiError> {
         self.get_json("get proxies", "proxies").await
     }
 
@@ -144,7 +166,14 @@ impl ApiClient {
     }
 
     pub async fn connections(&self) -> Result<ConnectionsResponse, ApiError> {
-        self.get_json("get connections", "connections").await
+        let mut response: ConnectionsResponse =
+            self.get_json("get connections", "connections").await?;
+        if self.managed_runtime().is_some() {
+            for row in &mut response.connections {
+                crate::runtime::peer::pool::normalize_chain(&mut row.chains);
+            }
+        }
+        Ok(response)
     }
 
     pub async fn select_proxy(&self, group: &str, proxy: &str) -> Result<(), ApiError> {
@@ -287,8 +316,33 @@ impl ApiClient {
             }
             return Err(ApiError::CodexProbeUnavailable);
         }
+        self.delay_at(&["proxies", proxy], "delay", target).await
+    }
+
+    pub(crate) async fn pool_delay(
+        &self,
+        provider: &str,
+        member: &str,
+        target: &ProbeTarget,
+    ) -> Result<DelayResponse, ApiError> {
+        self.delay_at(
+            &["providers", "proxies", provider, member],
+            "healthcheck",
+            target,
+        )
+        .await
+    }
+
+    async fn delay_at(
+        &self,
+        path: &[&str],
+        action: &str,
+        target: &ProbeTarget,
+    ) -> Result<DelayResponse, ApiError> {
         let operation = "probe proxy";
-        let mut endpoint = self.endpoint_segments(operation, &["proxies", proxy, "delay"])?;
+        let mut segments = path.to_vec();
+        segments.push(action);
+        let mut endpoint = self.endpoint_segments(operation, &segments)?;
         endpoint
             .query_pairs_mut()
             .append_pair("url", target.url().as_str())
@@ -309,7 +363,7 @@ impl ApiClient {
         struct TargetEvidence {
             alive: bool,
         }
-        let endpoint = self.endpoint_segments(operation, &["proxies", proxy])?;
+        let endpoint = self.endpoint_segments(operation, path)?;
         let evidence: Evidence = self
             .send_json(
                 operation,

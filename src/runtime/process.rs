@@ -209,6 +209,13 @@ impl ManagedRuntime {
             Some(self.secret.expose_secret().to_owned()),
             timeout,
         )
+        .map(|client| {
+            client.with_node_probes(
+                self.runtime_dir.join("runtime.yaml"),
+                self.proxy_username.expose_secret().to_owned(),
+                self.proxy_password.expose_secret().to_owned(),
+            )
+        })
         .map_err(|_| RuntimeError::ApiInitialization)
     }
 
@@ -603,7 +610,7 @@ fn spawn_managed_child(
         .map_err(|_| RuntimeError::Launch)
 }
 
-fn child_wrapper_command(
+pub(super) fn child_wrapper_command(
     launcher: &Path,
     executable: &Path,
     home: &Path,

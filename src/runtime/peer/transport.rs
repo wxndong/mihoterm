@@ -1,7 +1,7 @@
 //! A bounded TCP-only SOCKS5 adapter for Mihomo's upstream dialer. Connects
 //! only to an enrolled node's endpoint. TLS and proxy credentials stay in core.
 use super::{
-    ApiClient, Endpoint, Error, NetworkPath, TRANSPORT, activity::Activity, config, link,
+    ApiClient, Endpoint, Error, NetworkPath, TRANSPORT, activity::Activity, config, link, pool,
     supervisor::Plan,
 };
 use secrecy::ExposeSecret;
@@ -10,7 +10,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -22,10 +22,42 @@ use tokio::{
 
 pub(super) type Target = (String, u16);
 
+// DNS feedback is valid only for an unambiguous cold dial. A reused
+// session carries no fresh ticket. Concurrent dials invalidate the sample.
+#[derive(Default)]
+struct Dial {
+    active: usize,
+    serial: u64,
+    ticket: [u8; 6],
+}
+
+type Dials = Arc<Mutex<BTreeMap<Target, Dial>>>;
+pub(super) struct Observation(Dials, Target, u64);
+impl Observation {
+    pub fn finish(self) -> Option<[u8; 6]> {
+        let dials = self.0.lock().ok()?;
+        let dial = dials.get(&self.1)?;
+        (dial.serial == self.2.wrapping_add(1)).then_some(dial.ticket)
+    }
+}
+
+struct OpenDial(Dials, Target);
+impl Drop for OpenDial {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.0.lock()
+            && let Some(d) = map.get_mut(&self.1)
+        {
+            d.active -= 1;
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Routes {
-    allowed: Arc<BTreeMap<Target, String>>,
+    pub(super) allowed: Arc<BTreeMap<Target, String>>,
     pub nodes: Arc<BTreeMap<String, Target>>,
+    pub pools: Arc<std::collections::BTreeSet<String>>,
+    dials: Dials,
     managed_dns: bool,
     ipv6: bool,
 }
@@ -44,7 +76,7 @@ impl Routes {
             return Ok(Self::default());
         }
         let mut nodes = BTreeMap::new();
-        let allowed = config::sequence(&root, "proxies")
+        let mut allowed: BTreeMap<_, _> = config::sequence(&root, "proxies")
             .iter()
             .filter(|p| p["dialer-proxy"].as_str() == Some(TRANSPORT))
             .filter_map(|p| {
@@ -56,7 +88,36 @@ impl Routes {
                 Some((target, resolved))
             })
             .collect();
+        let mut pools = std::collections::BTreeSet::new();
+        for g in config::sequence(&root, "proxy-groups") {
+            let Some(name) = g["name"].as_str() else {
+                continue;
+            };
+            if !config::sequence(g, "use")
+                .first()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with(pool::PREFIX))
+                || pool::pair(&root, name).is_none()
+            {
+                continue;
+            }
+            let leaf = &root["proxy-providers"][pool::provider(name).as_str()]["payload"][0];
+            let host = leaf["server"].as_str().ok_or(Error::InvalidProfile)?;
+            let port = leaf["port"]
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or(Error::InvalidProfile)?;
+            let target = (normalize(host), port);
+            allowed.insert(
+                target.clone(),
+                config::lookup(&root, host).ok_or(Error::InvalidProfile)?,
+            );
+            nodes.insert(name.to_owned(), target);
+            pools.insert(name.to_owned());
+        }
         Ok(Self {
+            pools: Arc::new(pools),
+            dials: Dials::default(),
             allowed: Arc::new(allowed),
             nodes: Arc::new(nodes),
             managed_dns: root["dns"]["enable"].as_bool() == Some(true),
@@ -64,6 +125,29 @@ impl Routes {
                 && root["dns"]["ipv6"].as_bool() != Some(false),
         })
     }
+    pub fn observe(&self, name: &str) -> Option<Observation> {
+        let target = self.nodes.get(name)?;
+        let map = self.dials.lock().ok()?;
+        let dial = map.get(target);
+        if dial.is_some_and(|d| d.active != 0) {
+            return None;
+        }
+        Some(Observation(
+            self.dials.clone(),
+            target.clone(),
+            dial.map_or(0, |d| d.serial),
+        ))
+    }
+
+    fn opened(&self, target: &Target, id: [u8; 6]) -> OpenDial {
+        let mut map = self.dials.lock().unwrap_or_else(|e| e.into_inner());
+        let d = map.entry(target.clone()).or_default();
+        d.serial = d.serial.wrapping_add(1);
+        d.active += 1;
+        d.ticket = id;
+        OpenDial(self.dials.clone(), target.clone())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.allowed.is_empty()
     }
@@ -104,7 +188,14 @@ fn denied() -> io::Error {
 }
 
 // RFC 1928 CONNECT + RFC 1929 user/password. No BIND or UDP association.
-async fn authorize(s: &mut TcpStream, key: &str) -> io::Result<Target> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Leg {
+    Automatic,
+    Server,
+    Desktop,
+}
+
+pub(super) async fn authorize(s: &mut TcpStream, key: &str) -> io::Result<(Target, Leg)> {
     let mut greeting = [0; 3];
     s.read_exact(&mut greeting).await?;
     if greeting != [5, 1, 2] {
@@ -113,7 +204,13 @@ async fn authorize(s: &mut TcpStream, key: &str) -> io::Result<Target> {
     s.write_all(&[5, 2]).await?;
     let mut auth = [0; 7];
     s.read_exact(&mut auth).await?;
-    if &auth[..6] != b"\x01\x04peer" || usize::from(auth[6]) != key.len() {
+    let leg = match &auth[2..6] {
+        b"peer" => Leg::Automatic,
+        b"home" => Leg::Server,
+        b"desk" => Leg::Desktop,
+        _ => return Err(denied()),
+    };
+    if &auth[..2] != b"\x01\x04" || usize::from(auth[6]) != key.len() {
         s.write_all(&[1, 1]).await?;
         return Err(denied());
     }
@@ -143,7 +240,7 @@ async fn authorize(s: &mut TcpStream, key: &str) -> io::Result<Target> {
         }
         _ => return Err(denied()),
     };
-    Ok((host, s.read_u16().await?))
+    Ok(((host, s.read_u16().await?), leg))
 }
 
 impl Route {
@@ -173,41 +270,9 @@ impl Route {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
-    async fn connect(&self, host: &str, port: u16) -> io::Result<UnixStream> {
-        let mut wire = link::connect(&self.socket).await?;
-        let mut req = vec![5, 1, 0];
-        match host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => {
-                req.push(1);
-                req.extend(ip.octets());
-            }
-            Ok(IpAddr::V6(ip)) => {
-                req.push(4);
-                req.extend(ip.octets());
-            }
-            Err(_) => {
-                let domain = normalize(host);
-                let n = u8::try_from(domain.len()).map_err(|_| denied())?;
-                if n == 0 || !domain.is_ascii() {
-                    return Err(denied());
-                }
-                req.extend([3, n]);
-                req.extend(domain.as_bytes());
-            }
-        }
-        req.extend(port.to_be_bytes());
-        wire.write_all(&req).await?;
-        let mut result = [0; 10];
-        wire.read_exact(&mut result).await?;
-        if result[..4] != [5, 0, 0, 1] {
-            return Err(io::ErrorKind::ConnectionRefused.into());
-        }
-        Ok(wire)
-    }
-
     pub async fn forward(mut self, mut stream: TcpStream) -> io::Result<()> {
         stream.set_nodelay(true)?;
-        let target = timeout(
+        let (target, leg) = timeout(
             Duration::from_secs(3),
             authorize(&mut stream, self.peer.password.expose_secret()),
         )
@@ -216,14 +281,26 @@ impl Route {
         let host = self.plan.routes.allowed.get(&target).ok_or_else(denied)?;
 
         let accepted = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-        if self.plan.path == NetworkPath::Desktop {
-            if let Ok(Ok(mut wire)) =
-                timeout(Duration::from_secs(2), self.connect(host, target.1)).await
+        if leg == Leg::Desktop && self.plan.path == NetworkPath::Server {
+            return Err(denied());
+        }
+        // Never insert a server socket into the desktop pool, even on failure.
+        if leg == Leg::Desktop || (leg == Leg::Automatic && self.plan.path == NetworkPath::Desktop)
+        {
+            if let Ok(Ok((mut wire, ticket))) = timeout(
+                Duration::from_secs(2),
+                connect(&self.socket, host, target.1),
+            )
+            .await
             {
                 stream.write_all(&accepted).await?;
+                let _dial = (leg == Leg::Desktop).then(|| self.plan.routes.opened(&target, ticket));
                 let _transfer = self.activity.open(target, true);
                 copy_bidirectional(&mut stream, &mut wire).await?;
                 return Ok(());
+            }
+            if leg == Leg::Desktop {
+                return Err(io::ErrorKind::ConnectionRefused.into());
             }
             let _ = self.failed.try_send(());
         }
@@ -239,4 +316,39 @@ impl Route {
         copy_bidirectional(&mut stream, &mut direct).await?;
         Ok(())
     }
+}
+pub(super) async fn connect(
+    socket: &Path,
+    host: &str,
+    port: u16,
+) -> io::Result<(UnixStream, [u8; 6])> {
+    let mut wire = link::connect(socket).await?;
+    let mut req = vec![5, 1, 0];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            req.push(1);
+            req.extend(ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            req.push(4);
+            req.extend(ip.octets());
+        }
+        Err(_) => {
+            let domain = normalize(host);
+            let n = u8::try_from(domain.len()).map_err(|_| denied())?;
+            if n == 0 || !domain.is_ascii() {
+                return Err(denied());
+            }
+            req.extend([3, n]);
+            req.extend(domain.as_bytes());
+        }
+    }
+    req.extend(port.to_be_bytes());
+    wire.write_all(&req).await?;
+    let mut result = [0; 10];
+    wire.read_exact(&mut result).await?;
+    if result[..4] != [5, 0, 0, 1] {
+        return Err(io::ErrorKind::ConnectionRefused.into());
+    }
+    Ok((wire, result[4..].try_into().map_err(|_| denied())?))
 }

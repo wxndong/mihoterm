@@ -7,7 +7,13 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.2.2] - 2026-12-23
+## [0.2.2] - 2026-12-26
+
+### Added
+
+- Reuse AnyTLS sessions in separate desktop and server pools. Prepare the
+  fallback path with independent checks and switch new requests without
+  replaying active transfers.
 
 ### Fixed
 
@@ -15,7 +21,11 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Server fallback keeps the server DNS policy, rules and node selections.
   Update both components to use desktop resolution.
 - Check HTTPS through the selected node and show the last result separately
-  from SSH heartbeat status. Failed checks divert new dials temporarily.
+  from SSH heartbeat status. Keep new connections on the server until two
+  independent desktop HTTPS checks pass. Back off failed recovery checks.
+- Prefer recently verified desktop DNS answers and temporarily deprioritize
+  addresses that fail checks. Update both components to enable feedback.
+- Release profile locks explicitly even when child processes inherit them.
 
 ## [0.2.1] - 2026-12-15
 

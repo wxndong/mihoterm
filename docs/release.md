@@ -31,6 +31,7 @@ executable and core extracted from that exact archive with:
 - `tests/integration/test-managed-hosts-dns.py` (host aliases, restart, and occupied listener ports);
 - `tests/integration/test-peer.py` (repeat with `--legacy-binary` for in-place pairing
   and add `--previous-peer` with a v0.2.0 binary to test live handoff);
+- `tests/integration/test-anytls.py` (local TLS server, physical dial counts and held streams),
 - `tests/integration/test-resilience.py`;
 - `tests/integration/test-managed-recovery.py` (also pass `--legacy-binary` when validating
   a staged upgrade from a supported older release).
@@ -49,6 +50,14 @@ Portable builds use Zig 0.16.0 and cargo-zigbuild 0.23.0. Mihomo asset names,
 versions, and SHA-256 values are reviewed in `packaging/mihomo-assets.tsv`.
 Standard data commits and SHA-256 values are reviewed in
 `packaging/geodata-assets.tsv`.
+
+## Upgrading a watcher that already uses peer.d
+
+For a live upgrade from v0.2.1 or the v0.2.2 preview, follow the procedure
+below using `peer-v2.d` in place of `peer.d` for the new watcher. Create
+both private directories before starting it. If the running watcher already
+owns `peer-v2.d`, use `peer-pools.d` for this handoff. Leave the older directories
+and watchers in place until transfers finish. Fresh installs need neither.
 
 ## Upgrading an active v0.2.0 watcher
 

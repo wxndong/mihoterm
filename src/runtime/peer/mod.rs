@@ -6,7 +6,9 @@ mod config;
 mod enrollment;
 mod guard;
 mod link;
+pub(crate) mod pool;
 mod projection;
+mod recovery;
 mod supervisor;
 mod transport;
 
@@ -36,18 +38,22 @@ const PATH_FILE: &str = "peer-path.json";
 /// transport. The old owner keeps its listener, lock and SSH lease until
 /// its streams finish. The managed session and runtime.yaml remain shared.
 pub(super) fn workspace(root: &Path) -> Result<PathBuf, Error> {
-    let path = root.join("peer.d");
-    match fs::symlink_metadata(&path) {
-        Ok(m)
-            if m.is_dir()
-                && m.mode() & 0o077 == 0
-                && m.uid() == rustix::process::geteuid().as_raw() =>
-        {
-            Ok(path)
+    // Upgrade slots isolate each new watcher from leases that are draining.
+    for slot in ["peer-pools.d", "peer-v2.d", "peer.d"] {
+        let path = root.join(slot);
+        match fs::symlink_metadata(&path) {
+            Ok(m)
+                if m.is_dir()
+                    && m.mode() & 0o077 == 0
+                    && m.uid() == rustix::process::geteuid().as_raw() =>
+            {
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return Err(Error::PeerDirectory),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(root.to_owned()),
-        _ => Err(Error::PeerDirectory),
     }
+    Ok(root.to_owned())
 }
 
 /// The observed first hop. A fallback keeps the user's desktop preference.

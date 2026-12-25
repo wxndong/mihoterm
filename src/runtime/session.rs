@@ -131,7 +131,18 @@ impl SessionManager {
     }
 
     pub fn active(&self) -> Result<Option<ManagedSession>, RuntimeError> {
-        let _lock = try_acquire_lock(&self.root)?;
+        // A periodic controller poll holds the session lock briefly.
+        // Bound the wait for read-only status callers during a real reload.
+        let mut attempts = 0;
+        let _lock = loop {
+            match try_acquire_lock(&self.root) {
+                Err(RuntimeError::SessionBusy) if attempts < 5 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => break result?,
+            }
+        };
         self.active_locked()
     }
 
@@ -1341,6 +1352,14 @@ fn process_start_ticks(pid: u32) -> Option<u64> {
         .nth(19)?
         .parse()
         .ok()
+}
+
+pub(super) fn probe_executable(dir: &Path) -> Option<PathBuf> {
+    let record = read_record(dir.parent()?).ok()??;
+    if record.runtime_dir != dir || !child_matches(&record) {
+        return None;
+    }
+    fs::read_link(format!("/proc/{}/exe", record.pid)).ok()
 }
 
 fn child_matches(record: &StoredSession) -> bool {

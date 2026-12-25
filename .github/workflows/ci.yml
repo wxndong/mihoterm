@@ -56,3 +56,4 @@ jobs:
           python3 tests/integration/test-managed-hosts-dns.py --binary target/release/mihoterm \
             --mihomo "$core_dir/mihomo" --root target
           python3 tests/integration/test-peer.py --binary target/release/mihoterm --mihomo "$core_dir/mihomo"
+          python3 tests/integration/test-anytls.py --binary target/release/mihoterm --mihomo "$core_dir/mihomo"

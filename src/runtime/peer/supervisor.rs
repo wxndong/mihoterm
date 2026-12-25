@@ -117,78 +117,9 @@ impl Bridge {
         let (failed, failures) = mpsc::channel(1);
         // A blocked heartbeat or controller query cannot block new TCP accepts.
         tokio::select! {
-            () = self.monitor(runtime, &control, state, failures) => (),
+            () = self.monitor(runtime, &control, state, failures, &client) => (),
             () = super::guard::monitor(&self.root, runtime, &client, receiver.clone()) => (),
-            () = self.check_https(&client, receiver.clone(), failed.clone(), &control) => (),
             () = self.serve(&client, receiver, failed, runtime) => (),
-        }
-    }
-
-    // The SSH heartbeat cannot detect an upstream that accepts TCP but
-    // stalls during TLS. Keep actual requests outside the accept loop.
-    async fn check_https(
-        &self,
-        client: &ApiClient,
-        state: watch::Receiver<Plan>,
-        failed: mpsc::Sender<()>,
-        control: &Path,
-    ) {
-        let mut index = 0usize;
-        loop {
-            tokio::time::sleep(Duration::from_secs(8)).await;
-            let plan = state.borrow().clone();
-            if plan.path != NetworkPath::Desktop {
-                continue;
-            }
-            let paths = self.activity.snapshot(&plan.routes.nodes);
-            let active: Vec<_> = paths
-                .iter()
-                .filter(|(name, path)| {
-                    // A loopback-only proxy cannot be a public desktop egress.
-                    let target = &plan.routes.nodes[*name];
-                    !target
-                        .0
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-                        && (paths.len() == 1 || matches!(path.label(), "Desktop" | "Both"))
-                })
-                .collect();
-            if active.is_empty() {
-                continue;
-            }
-            let (node, _) = active[index % active.len()];
-            index = index.wrapping_add(1);
-            let mut ok = false;
-            for (url, expected) in [
-                ("https://www.gstatic.com/generate_204", "204"),
-                ("https://github.com/robots.txt", "200"),
-            ] {
-                let Ok(target) = crate::probe::ProbeTarget::new("Peer HTTPS", url, expected, 1800)
-                else {
-                    continue;
-                };
-                if client.probe_delay(node, &target).await.is_ok() {
-                    ok = true;
-                    break;
-                }
-            }
-            let stale = {
-                let current = state.borrow();
-                current.path != NetworkPath::Desktop || current.revision != plan.revision
-            };
-            if stale {
-                continue;
-            }
-            let report = serde_json::json!({"node":node,"ok":ok,"unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()});
-            let _ = replace_private(
-                &control.join("peer-health.json"),
-                report.to_string().as_bytes(),
-            );
-            if !ok {
-                let _ = failed.try_send(());
-            } else {
-                tokio::time::sleep(Duration::from_secs(52)).await;
-            }
         }
     }
 
@@ -198,13 +129,20 @@ impl Bridge {
         control: &Path,
         state: watch::Sender<Plan>,
         mut failures: mpsc::Receiver<()>,
+        client: &ApiClient,
     ) {
         let mut poll = tokio::time::interval(CHECK_INTERVAL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut health = Health::default();
         let mut plan = Plan::default();
         let mut reported = None;
+        let mut reconciled = Instant::now();
         let mut paths = None;
+        let mut checks = JoinSet::new();
+        let mut standby = JoinSet::new();
+        let mut focus: Option<String> = None;
+        let mut index = 0usize;
+        let mut enabled = false;
         loop {
             let previous = plan.path;
             let mut changed = false;
@@ -212,19 +150,55 @@ impl Bridge {
                 _ = poll.tick() => {
                     changed = plan.refresh(runtime, &self.endpoint);
                     let settings = Settings::load(&self.root).ok().flatten();
-                    let requested = settings.as_ref().map_or(Preference::Server, |s| s.preference);
+                    let requested = settings.as_ref()
+                        .is_some_and(|s| s.preference == Preference::Peer);
                     let guard = settings.and_then(|s| s.guard);
+                    if changed || enabled != requested {
+                        health = Health::default();
+                        focus = None;
+                        standby.abort_all();
+                        checks.abort_all();
+                        enabled = requested;
+                        let _ = fs::remove_file(control.join("peer-health.json"));
+                    }
                     changed |= plan.guard != guard;
                     plan.guard = guard;
-                    let ready = health.observe(link::alive(&self.socket).await);
-                    plan.path = match requested {
-                        Preference::Server => NetworkPath::Server,
-                        Preference::Peer if ready && !plan.routes.is_empty() => NetworkPath::Desktop,
-                        Preference::Peer => NetworkPath::Fallback,
-                    };
-                    // Heartbeats gate new dials only. A missed check is not
-                    // evidence that any particular open stream has failed.
                     let current = self.activity.snapshot(&plan.routes.nodes);
+                    let alive = enabled && !plan.routes.is_empty() && link::alive(&self.socket).await;
+                    if !alive {
+                        checks.abort_all();
+                    }
+                    let ready = health.observe(alive);
+                    let candidate = plan.candidate(&current, index);
+                    plan.path = if !enabled {
+                        NetworkPath::Server
+                    } else if ready && (candidate.is_none() || health.admitted) {
+                        NetworkPath::Desktop
+                    } else {
+                        NetworkPath::Fallback
+                    };
+                    if ready && checks.is_empty() && health.due()
+                        && let Some(node) = focus.clone().or(candidate)
+                    {
+                        // Prime fallback independently. A slow server must not
+                        // block desktop admission or the SSH heartbeat.
+                        if standby.is_empty() && plan.routes.pools.contains(&node) {
+                            let api = client.clone();
+                            let name = node.clone();
+                            standby.spawn(async move {
+                                let [home,_] = super::pool::members(&name);
+                                super::recovery::probe_pool(&api,&name,&home,None).await
+                            });
+                        }
+                        let socket = self.socket.clone();
+                        let dir = runtime.to_owned();
+                        let snapshot = plan.clone();
+                        let api=client.clone();
+                        checks.spawn(async move {
+                            let ok = super::recovery::check(&dir, &socket, &snapshot, &node,&api).await;
+                            (node, ok, snapshot.is_current(&dir))
+                        });
+                    }
                     if paths.as_ref() != Some(&current)
                         && let Ok(bytes) = serde_json::to_vec(&current)
                         && replace_private(&control.join(activity::FILE), &bytes).is_ok()
@@ -232,15 +206,52 @@ impl Bridge {
                         paths = Some(current);
                     }
                 }
+                _ = standby.join_next(), if !standby.is_empty() => continue,
                 Some(()) = failures.recv() => {
-                    health.backoff();
                     if plan.path == NetworkPath::Desktop {
+                        health.backoff();
+                        checks.abort_all();
+                        plan.path = NetworkPath::Fallback;
+                    }
+                }
+                Some(Ok((node, ok, true))) = checks.join_next(), if !checks.is_empty() => {
+                    if !enabled || !health.link_ready() || !plan.is_current(runtime) {
+                        continue;
+                    }
+                    health.result(ok);
+                    let report = serde_json::json!({
+                        "node": node, "ok": ok,
+                        "unix": std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+                    });
+                    let _ = replace_private(&control.join("peer-health.json"), report.to_string().as_bytes());
+                    if health.admitted && ok {
+                        focus = None;
+                        index = index.wrapping_add(1);
+                    } else {
+                        focus = Some(node);
+                    }
+                    if !health.admitted {
                         plan.path = NetworkPath::Fallback;
                     }
                 }
             }
             if changed || previous != plan.path {
                 state.send_replace(plan.clone());
+            }
+            // Reconcile after a change or controller restart, without
+            // downloading the entire proxy list on every heartbeat.
+            if changed
+                || reported != Some(plan.path)
+                || reconciled.elapsed() >= Duration::from_secs(30)
+            {
+                if super::pool::select(client, &plan, runtime).await {
+                    reconciled = Instant::now();
+                } else {
+                    reported = None;
+                    let _ = fs::remove_file(control.join(PATH_FILE));
+                    continue;
+                }
             }
             // Retrying a failed status write must not interrupt the data plane.
             if reported != Some(plan.path)
@@ -298,6 +309,34 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    fn candidate(&self, paths: &activity::NodePaths, index: usize) -> Option<String> {
+        // Loopback-only test fixtures have no public desktop egress.
+        let nodes: Vec<_> = self
+            .routes
+            .nodes
+            .iter()
+            .filter(|(_, t)| {
+                !t.0.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            })
+            .map(|(name, _)| name)
+            .collect();
+        if nodes.is_empty() {
+            return None;
+        }
+        let active: Vec<_> = nodes
+            .iter()
+            .copied()
+            .filter(|name| {
+                paths
+                    .get(*name)
+                    .is_some_and(|p| *p != activity::Paths::default())
+            })
+            .collect();
+        let pool = if active.is_empty() { nodes } else { active };
+        Some(pool[index % pool.len()].clone())
+    }
+
     // A successful profile reload atomically replaces the runtime file.
     // Recheck its identity after authentication too: a saved selector can
     // be restored by Mihomo before the next background heartbeat.
@@ -334,45 +373,98 @@ impl Plan {
 #[derive(Default)]
 struct Health {
     good: u8,
+    successes: u8,
+    failures: u8,
+    admitted: bool,
+    level: u8,
     retry: Option<Instant>,
 }
-
 impl Health {
+    fn link_ready(&self) -> bool {
+        self.good >= 2
+    }
     fn observe(&mut self, ok: bool) -> bool {
         if !ok {
             self.good = 0;
-            return false;
+            self.successes = 0;
+            self.failures = 0;
+            if self.admitted {
+                self.retry = None;
+            }
+            self.admitted = false;
+        } else {
+            self.good = self.good.saturating_add(1);
         }
-        if self.retry.is_some_and(|t| Instant::now() < t) {
-            return false;
-        }
-        self.good = self.good.saturating_add(1);
-        self.good >= 2
+        self.link_ready()
+    }
+    fn due(&self) -> bool {
+        self.retry.is_none_or(|t| Instant::now() >= t)
     }
     fn backoff(&mut self) {
-        self.good = 0;
-        self.retry = Some(Instant::now() + Duration::from_secs(15));
+        self.admitted = false;
+        self.successes = 0;
+        self.failures = 0;
+        self.retry = Some(Instant::now() + Duration::from_secs(15 << self.level));
+        self.level = (self.level + 1).min(3);
+    }
+    fn result(&mut self, ok: bool) {
+        if ok {
+            self.failures = 0;
+            self.successes = self.successes.saturating_add(1);
+            if self.successes >= 2 {
+                self.admitted = true;
+                self.level = 0;
+            }
+            self.retry =
+                Some(Instant::now() + Duration::from_secs(if self.admitted { 30 } else { 3 }));
+        } else {
+            self.successes = 0;
+            self.failures += 1;
+            if !self.admitted || self.failures >= 2 {
+                self.backoff();
+            } else {
+                self.retry = None;
+            }
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn two_good_checks_admit_and_one_miss_falls_back_without_evicting() {
+    fn heartbeat_never_overrides_https() {
         let mut h = Health::default();
         assert!(!h.observe(true));
         assert!(h.observe(true));
-        assert!(!h.observe(false));
-        assert!(!h.observe(true));
-        assert!(h.observe(true));
-        assert!(!h.observe(false));
-        h.backoff();
-        assert!(!h.observe(true));
-        assert!(!h.observe(true));
-        h.retry = Some(Instant::now());
-        assert!(!h.observe(true));
-        assert!(h.observe(true));
+        assert!(!h.admitted);
+        h.result(true);
+        assert!(!h.admitted);
+        h.result(true);
+        assert!(h.admitted);
+        h.result(false);
+        assert!(h.admitted);
+        h.result(false);
+        assert!(!h.admitted);
+        for seconds in [15, 30, 60, 120, 120] {
+            let remaining = h
+                .retry
+                .unwrap()
+                .saturating_duration_since(Instant::now())
+                .as_secs();
+            assert!((seconds - 1..=seconds).contains(&remaining));
+            assert!(h.observe(true));
+            assert!(!h.admitted);
+            assert!(!h.due());
+            h.result(false);
+        }
+        h.result(true);
+        h.observe(false);
+        h.observe(true);
+        h.observe(true);
+        h.result(true);
+        assert!(!h.admitted);
+        h.result(true);
+        assert!(h.admitted);
+        assert_eq!(h.level, 0);
     }
 }

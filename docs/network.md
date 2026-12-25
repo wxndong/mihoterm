@@ -76,13 +76,45 @@ The server still chooses the rule and node. No IP is pinned.
 
 Run `mihoterm network status` to distinguish the SSH heartbeat from the
 last HTTPS result and its age. For a single selected upstream, the watcher
-checks HTTPS even when idle. For multiple nodes it samples active desktop
-routes in rotation. It expects 204 from www.gstatic.com/generate_204 and
-tries github.com/robots.txt (200) on failure. Successful checks run about
-once a minute and use a small amount of proxy traffic. If both fail, new
-connections temporarily use the server path across the lending group.
-After a 15-second cooldown and two good heartbeats the desktop is retried.
+checks HTTPS even when idle. With several enrolled nodes, it rotates among
+active nodes (all enrolled nodes when idle) and retests a failing node.
+Every three seconds it checks the SSH link. Two good heartbeats allow
+testing, but applications stay on the server until two consecutive
+desktop-only HTTPS checks succeed. AnyTLS probes use the dedicated
+desktop pool. Other protocols use a short-lived isolated Mihomo process
+with the original TLS settings and no server fallback or application
+listener. Each check expects 204 from
+www.gstatic.com/generate_204 or 200 from github.com/robots.txt.
+
+Healthy routes are checked about every 30 seconds. After one failed round
+the watcher checks again promptly. Two failed rounds divert new connections
+to the server. A lost link or failed desktop dial triggers immediate fallback.
+Failed recovery checks back off for 15, 30, 60 and then 120 seconds.
+The desktop resolves the node again for each dial, preferring verified
+addresses for five minutes and deprioritizing failed addresses for two.
+Only public addresses in the current answer are eligible. Both paths may
+still fail when the node itself or its only address is unavailable.
 Existing streams are never replayed. A probe cannot certify a long stream.
+
+## AnyTLS connection reuse
+
+Each eligible AnyTLS node has separate server and desktop clients in the
+managed core. A private selector keeps the original name, so rules and
+user groups continue to reference the same node. Only new requests switch
+pools. A failed desktop dial cannot put a server socket into the desktop
+pool. A request already in flight is never replayed.
+
+While checking the desktop, the watcher also sends a small HTTPS probe
+through the server pool to prepare fallback. That response cannot qualify
+the desktop for recovery. The generated configuration allows idle
+sessions at least 60 seconds between uses. The source profile is unchanged.
+The connections view may show both paths while a pool is idle. Parallel
+requests can create more than one session.
+
+Explicit `disable-reuse: true` is honored. Profiles that filter automatically
+included proxies by name or type retain the unpooled dialer to preserve
+membership. The `MihoTerm.Pool.` prefix is reserved in paired profiles.
+Unpaired profiles and external controllers need no changes.
 
 ## Idle guard
 

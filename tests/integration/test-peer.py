@@ -146,9 +146,16 @@ def test_peer(base, binary, core, legacy, previous=None):
     ]
 
     def run(*args, ok=True):
-        result = subprocess.run(
-            cli + list(args), env=env, capture_output=True, text=True, timeout=30, check=False
-        )
+        # Older CLIs can race the previous watcher's startup lock. Only retry
+        # that pre-upgrade setup step, never assertions on the tested binary.
+        for _ in range(5):
+            result = subprocess.run(
+                cli + list(args), env=env, capture_output=True, text=True, timeout=30, check=False
+            )
+            if not (previous and cli[0] == str(previous) and args[0] == "select"
+                    and "the managed proxy session is busy" in result.stderr):
+                break
+            time.sleep(0.1)
         assert (result.returncode == 0) == ok, (args, result.stderr)
         return result.stdout
 
@@ -314,12 +321,13 @@ def test_peer(base, binary, core, legacy, previous=None):
             direct = stack.enter_context(stream())
             ping(direct, b"server")
             cli[0] = str(binary)
-            slot = state / "peer.d"
+            slot_name = "peer-v2.d" if os.environ.get("MIHOTERM_TEST_SECOND_SLOT") else "peer.d"
+            slot = state / slot_name
             slot.symlink_to(state)
             run("network", "directory", ok=False)
             slot.unlink()
             slot.mkdir(mode=0o700)
-            (Path(rec["runtime_dir"]) / "peer.d").mkdir(mode=0o700)
+            (Path(rec["runtime_dir"]) / slot_name).mkdir(mode=0o700)
             start_watcher()
             revision = json.loads(run("network", "inspect"))["revision"]
             run("network", "pair", "--revision", revision, "--node", "One")
