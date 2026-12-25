@@ -86,9 +86,11 @@ with the original TLS settings and no server fallback or application
 listener. Each check expects 204 from
 www.gstatic.com/generate_204 or 200 from github.com/robots.txt.
 
-Healthy routes are checked about every 30 seconds. After one failed round
-the watcher checks again promptly. Two failed rounds divert new connections
-to the server. A lost link or failed desktop dial triggers immediate fallback.
+Healthy routes are checked about every 30 seconds. The watcher retests
+a weak result before diverting new connections. Loss of SSH takes effect
+at the next heartbeat. A rejected desktop CONNECT signals fallback immediately
+unless a recent check found the server path unavailable. In that case the
+watcher expedites another comparison.
 Failed recovery checks back off for 15, 30, 60 and then 120 seconds.
 The desktop resolves the node again for each dial, preferring verified
 addresses for five minutes and deprioritizing failed addresses for two.
@@ -104,10 +106,33 @@ user groups continue to reference the same node. Only new requests switch
 pools. A failed desktop dial cannot put a server socket into the desktop
 pool. A request already in flight is never replayed.
 
-While checking the desktop, the watcher also sends a small HTTPS probe
-through the server pool to prepare fallback. That response cannot qualify
-the desktop for recovery. The generated configuration allows idle
-sessions at least 60 seconds between uses. The source profile is unchanged.
+Each round requests both check URLs concurrently through each pool. This
+can warm two sessions per path. The desktop must reach at least one target
+and match or exceed the server's success count for two rounds to return.
+Two consecutive weaker rounds divert new requests to the server. If neither
+path succeeds, the watcher keeps an active desktop and rechecks promptly.
+The decision applies to the shared route, with the affected node tested first.
+
+A new AnyTLS wire has four seconds to start replying. A timeout drops only
+that socket. Established streams have no blanket read deadline. The watcher
+samples the local controller every three seconds on an active pooled desktop.
+Three samples with an unchanged upload and no response request a fresh check.
+This observation never authorizes closing an application connection.
+
+The generated profile sets a 45-second idle timeout, an eight-second sweep
+and zero pinned idle sessions. After repeated comparative failures the
+watcher leaves the desktop pool unused for at least 58 seconds before
+probing it again. Mihomo retires idle sessions, including healthy idle ones.
+A stream still in use stays under the core's control. The controller does
+not expose a per-session mapping back to application requests. The source
+profile is unchanged.
+
+Use `mihoterm network status` for both check counts and the round duration.
+For optional timing logs, run the foreground desktop helper with
+`--diagnostics` (node DNS and TCP) and set `MIHOTERM_PEER_DIAGNOSTICS=1`
+on the server watcher (server DNS/TCP, adapter and first upstream byte).
+These timings do not certify the full target TLS handshake.
+
 The connections view may show both paths while a pool is idle. Parallel
 requests can create more than one session.
 

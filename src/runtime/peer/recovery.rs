@@ -84,29 +84,37 @@ fn start(runtime: &Path, node: &str, port: u16, key: &str) -> Option<(Canary, Ap
 
 // Never change the active selector to test an inactive path. A successful
 // native probe also leaves a reusable AnyTLS session in that path's pool.
-pub(super) async fn probe_pool(
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Scores {
+    pub desktop: u8,
+    pub server: Option<u8>,
+    pub elapsed_ms: u64,
+}
+
+async fn probe_pool(
     client: &ApiClient,
     node: &str,
     member: &str,
     desktop: Option<(&Path, &Plan)>,
-) -> bool {
+) -> u8 {
     let provider = super::pool::provider(node);
-    for (url, expected) in TARGETS {
-        let Ok(probe) = crate::probe::ProbeTarget::new("Peer HTTPS", url, expected, 1800) else {
-            continue;
+    let probe = async |(url, expected)| {
+        let Ok(target) = crate::probe::ProbeTarget::new("Peer HTTPS", url, expected, 1800) else {
+            return false;
         };
         let observation = desktop.and_then(|(_, plan)| plan.routes.observe(node));
-        let ok = client.pool_delay(&provider, member, &probe).await.is_ok();
+        let ok = client.pool_delay(&provider, member, &target).await.is_ok();
         if let (Some((socket, _)), Some(observation)) = (desktop, observation)
             && let Some(id) = observation.finish()
         {
             feedback(socket, id, ok).await;
         }
-        if ok {
-            return true;
-        }
-    }
-    false
+        ok
+    };
+    // Different URLs give independent controller histories. Concurrent checks
+    // can warm two physical sessions without pinning idle sockets forever.
+    let (a, b) = tokio::join!(probe(TARGETS[0]), probe(TARGETS[1]));
+    u8::from(a) + u8::from(b)
 }
 
 async fn feedback(socket: &Path, id: [u8; 6], ok: bool) {
@@ -127,16 +135,34 @@ pub(super) async fn check(
     plan: &Plan,
     node: &str,
     client: &ApiClient,
-) -> bool {
-    if plan.routes.pools.contains(node) {
-        let [_, desk] = super::pool::members(node);
-        return probe_pool(client, node, &desk, Some((socket, plan))).await;
+) -> Scores {
+    let start = std::time::Instant::now();
+    let (desktop, server) = if plan.routes.pools.contains(node) {
+        let [home, desk] = super::pool::members(node);
+        let (desktop, server) = tokio::join!(
+            timeout(
+                Duration::from_secs(5),
+                probe_pool(client, node, &desk, Some((socket, plan)))
+            ),
+            timeout(
+                Duration::from_secs(4),
+                probe_pool(client, node, &home, None)
+            )
+        );
+        (desktop.unwrap_or(0), Some(server.unwrap_or(0)))
+    } else {
+        let ok = timeout(Duration::from_secs(12), run(runtime, socket, plan, node))
+            .await
+            .ok()
+            .flatten()
+            == Some(true);
+        (u8::from(ok), None)
+    };
+    Scores {
+        desktop,
+        server,
+        elapsed_ms: start.elapsed().as_millis() as u64,
     }
-    timeout(Duration::from_secs(12), run(runtime, socket, plan, node))
-        .await
-        .ok()
-        .flatten()
-        == Some(true)
 }
 
 async fn run(runtime: &Path, socket: &Path, plan: &Plan, node: &str) -> Option<bool> {

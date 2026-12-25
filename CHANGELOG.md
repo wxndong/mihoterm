@@ -7,6 +7,22 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
+### Fixed
+
+- Signal desktop CONNECT failures from the dedicated AnyTLS dialer.
+  Drop a silent new wire without resetting healthy transfers.
+- Compare paired HTTPS results before switching paths. Let the native
+  idle sweep retire unused sessions after repeated path-specific failures.
+
+### Added
+
+- Warm each pool with concurrent checks. Request early checks on stalled
+  uploads and report per-path results, with optional transport timings.
+- Exercise silent upstreams, live SSH with rejected dials, idle replacement
+  and held transfers against a local AnyTLS server.
+
 ## [0.2.2] - 2026-12-26
 
 ### Added
@@ -378,7 +394,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Request Mihomo-compatible YAML from subscription services that select their
   response format from the client identifier.
 
-[Unreleased]: https://github.com/wxndong/mihoterm/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/wxndong/mihoterm/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/wxndong/mihoterm/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/wxndong/mihoterm/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/wxndong/mihoterm/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/wxndong/mihoterm/compare/v0.1.3...v0.2.0
