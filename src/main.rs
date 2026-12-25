@@ -160,10 +160,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or(RuntimeError::SessionNotRunning)?
                     .api_client(Duration::from_millis(timeout_ms))?
             };
-            if controller.is_none()
-                && group == mihoterm::runtime::peer::TRANSPORT
-                && mihoterm::runtime::peer::selection(&client, &client.proxies().await?).is_some()
-            {
+            if controller.is_none() && client.is_peer_selector(&group).await? {
                 return Err("the peer transport is managed automatically".into());
             }
             let report = if reconnect {

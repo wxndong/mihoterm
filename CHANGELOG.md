@@ -9,6 +9,12 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.2.2] - 2026-12-26
 
+### Added
+
+- Reuse AnyTLS sessions in separate desktop and server pools. Prepare the
+  fallback path with independent checks and switch new requests without
+  replaying active transfers.
+
 ### Fixed
 
 - Resolve enrolled node hostnames on the computer lending its network.

@@ -117,7 +117,7 @@ impl Bridge {
         let (failed, failures) = mpsc::channel(1);
         // A blocked heartbeat or controller query cannot block new TCP accepts.
         tokio::select! {
-            () = self.monitor(runtime, &control, state, failures) => (),
+            () = self.monitor(runtime, &control, state, failures, &client) => (),
             () = super::guard::monitor(&self.root, runtime, &client, receiver.clone()) => (),
             () = self.serve(&client, receiver, failed, runtime) => (),
         }
@@ -129,14 +129,17 @@ impl Bridge {
         control: &Path,
         state: watch::Sender<Plan>,
         mut failures: mpsc::Receiver<()>,
+        client: &ApiClient,
     ) {
         let mut poll = tokio::time::interval(CHECK_INTERVAL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut health = Health::default();
         let mut plan = Plan::default();
         let mut reported = None;
+        let mut reconciled = Instant::now();
         let mut paths = None;
         let mut checks = JoinSet::new();
+        let mut standby = JoinSet::new();
         let mut focus: Option<String> = None;
         let mut index = 0usize;
         let mut enabled = false;
@@ -153,6 +156,7 @@ impl Bridge {
                     if changed || enabled != requested {
                         health = Health::default();
                         focus = None;
+                        standby.abort_all();
                         checks.abort_all();
                         enabled = requested;
                         let _ = fs::remove_file(control.join("peer-health.json"));
@@ -176,11 +180,22 @@ impl Bridge {
                     if ready && checks.is_empty() && health.due()
                         && let Some(node) = focus.clone().or(candidate)
                     {
+                        // Prime fallback independently. A slow server must not
+                        // block desktop admission or the SSH heartbeat.
+                        if standby.is_empty() && plan.routes.pools.contains(&node) {
+                            let api = client.clone();
+                            let name = node.clone();
+                            standby.spawn(async move {
+                                let [home,_] = super::pool::members(&name);
+                                super::recovery::probe_pool(&api,&name,&home,None).await
+                            });
+                        }
                         let socket = self.socket.clone();
                         let dir = runtime.to_owned();
                         let snapshot = plan.clone();
+                        let api=client.clone();
                         checks.spawn(async move {
-                            let ok = super::recovery::check(&dir, &socket, &snapshot, &node).await;
+                            let ok = super::recovery::check(&dir, &socket, &snapshot, &node,&api).await;
                             (node, ok, snapshot.is_current(&dir))
                         });
                     }
@@ -191,6 +206,7 @@ impl Bridge {
                         paths = Some(current);
                     }
                 }
+                _ = standby.join_next(), if !standby.is_empty() => continue,
                 Some(()) = failures.recv() => {
                     if plan.path == NetworkPath::Desktop {
                         health.backoff();
@@ -222,6 +238,20 @@ impl Bridge {
             }
             if changed || previous != plan.path {
                 state.send_replace(plan.clone());
+            }
+            // Reconcile after a change or controller restart, without
+            // downloading the entire proxy list on every heartbeat.
+            if changed
+                || reported != Some(plan.path)
+                || reconciled.elapsed() >= Duration::from_secs(30)
+            {
+                if super::pool::select(client, &plan, runtime).await {
+                    reconciled = Instant::now();
+                } else {
+                    reported = None;
+                    let _ = fs::remove_file(control.join(PATH_FILE));
+                    continue;
+                }
             }
             // Retrying a failed status write must not interrupt the data plane.
             if reported != Some(plan.path)

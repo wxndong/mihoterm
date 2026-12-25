@@ -1,4 +1,5 @@
-//! A throwaway core tests one enrolled leaf through a desktop-only listener.
+//! Test the fixed desktop pool directly. For other protocols a temporary
+//! core tests one enrolled leaf through a desktop-only listener.
 //! It has no application listeners, selectors, providers or server fallback.
 use super::{
     ApiClient, TRANSPORT, config, link, read_private_profile, supervisor::Plan, transport,
@@ -20,6 +21,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+const TARGETS: [(&str, &str); 2] = [
+    ("https://www.gstatic.com/generate_204", "204"),
+    ("https://github.com/robots.txt", "200"),
+];
 struct Canary(PathBuf, Option<Child>);
 impl Drop for Canary {
     fn drop(&mut self) {
@@ -77,7 +82,56 @@ fn start(runtime: &Path, node: &str, port: u16, key: &str) -> Option<(Canary, Ap
     Some((guard, client))
 }
 
-pub(super) async fn check(runtime: &Path, socket: &Path, plan: &Plan, node: &str) -> bool {
+// Never change the active selector to test an inactive path. A successful
+// native probe also leaves a reusable AnyTLS session in that path's pool.
+pub(super) async fn probe_pool(
+    client: &ApiClient,
+    node: &str,
+    member: &str,
+    desktop: Option<(&Path, &Plan)>,
+) -> bool {
+    let provider = super::pool::provider(node);
+    for (url, expected) in TARGETS {
+        let Ok(probe) = crate::probe::ProbeTarget::new("Peer HTTPS", url, expected, 1800) else {
+            continue;
+        };
+        let observation = desktop.and_then(|(_, plan)| plan.routes.observe(node));
+        let ok = client.pool_delay(&provider, member, &probe).await.is_ok();
+        if let (Some((socket, _)), Some(observation)) = (desktop, observation)
+            && let Some(id) = observation.finish()
+        {
+            feedback(socket, id, ok).await;
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+async fn feedback(socket: &Path, id: [u8; 6], ok: bool) {
+    if id == [0; 6] {
+        return;
+    }
+    let _ = timeout(Duration::from_secs(1), async {
+        let mut s = link::connect(socket).await?;
+        s.write_all(&[5, 0xf0, 0, u8::from(ok)]).await?;
+        s.write_all(&id).await
+    })
+    .await;
+}
+
+pub(super) async fn check(
+    runtime: &Path,
+    socket: &Path,
+    plan: &Plan,
+    node: &str,
+    client: &ApiClient,
+) -> bool {
+    if plan.routes.pools.contains(node) {
+        let [_, desk] = super::pool::members(node);
+        return probe_pool(client, node, &desk, Some((socket, plan))).await;
+    }
     timeout(Duration::from_secs(12), run(runtime, socket, plan, node))
         .await
         .ok()
@@ -97,10 +151,7 @@ async fn run(runtime: &Path, socket: &Path, plan: &Plan, node: &str) -> Option<b
         }
         sleep(Duration::from_millis(50)).await;
     }
-    for (url, expected) in [
-        ("https://www.gstatic.com/generate_204", "204"),
-        ("https://github.com/robots.txt", "200"),
-    ] {
+    for (url, expected) in TARGETS {
         let probe = crate::probe::ProbeTarget::new("Peer HTTPS", url, expected, 3200).ok()?;
         let mut ticket = None;
         let mut tasks = tokio::task::JoinSet::new();
@@ -112,7 +163,7 @@ async fn run(runtime: &Path, socket: &Path, plan: &Plan, node: &str) -> Option<b
                 result = listener.accept(), if tasks.len() < 4 => {
                     let (mut stream, _) = result.ok()?;
                     let auth = transport::authorize(&mut stream, &key);
-                    let Ok(Ok(requested)) = timeout(Duration::from_secs(1), auth).await else {
+                    let Ok(Ok((requested,transport::Leg::Automatic))) = timeout(Duration::from_secs(1), auth).await else {
                         continue;
                     };
                     if &requested != target { continue; }
@@ -128,14 +179,8 @@ async fn run(runtime: &Path, socket: &Path, plan: &Plan, node: &str) -> Option<b
                 }
             }
         };
-        if let Some(id) = ticket.filter(|id| *id != [0; 6]) {
-            // Private extension: associate a verified result only with this dial.
-            let _ = timeout(Duration::from_secs(1), async {
-                let mut s = link::connect(socket).await?;
-                s.write_all(&[5, 0xf0, 0, u8::from(ok)]).await?;
-                s.write_all(&id).await
-            })
-            .await;
+        if let Some(id) = ticket {
+            feedback(socket, id, ok).await;
         }
         if ok {
             return Some(true);

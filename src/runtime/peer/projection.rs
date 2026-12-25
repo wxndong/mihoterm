@@ -3,6 +3,7 @@
 use super::{
     Error, Settings,
     config::{ADAPTER, TRANSPORT, sequence},
+    pool,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -13,7 +14,7 @@ pub(super) struct Endpoint {
     pub password: SecretString,
 }
 
-fn as_yaml(value: serde_json::Value) -> Result<Value, Error> {
+pub(super) fn as_yaml(value: serde_json::Value) -> Result<Value, Error> {
     yaml_serde::to_value(value).map_err(|_| Error::ConfigurationSerialization)
 }
 
@@ -26,7 +27,10 @@ fn user_entries(doc: &Value) -> impl Iterator<Item = &Value> {
 /// Reserve names before editing any state. A provider or user selector with
 /// a matching name must never silently acquire a route to the private adapter.
 pub(super) fn validate(doc: &Value) -> Result<(), Error> {
-    let reserved = |name: &Value| matches!(name.as_str(), Some(TRANSPORT | ADAPTER));
+    let reserved = |name: &Value| {
+        matches!(name.as_str(), Some(TRANSPORT | ADAPTER))
+            || name.as_str().is_some_and(|s| s.starts_with(pool::PREFIX))
+    };
     let conflict = user_entries(doc).any(|entry| {
         reserved(&entry["name"])
             || reserved(&entry["dialer-proxy"])
@@ -68,27 +72,58 @@ impl Endpoint {
             return Ok(bytes);
         }
         let global = implicit_global(&doc);
+        // A filtered include-all list is evaluated by the core against static
+        // leaves only. Keep that representation when the filter is opaque.
+        let dynamic = |g: &Value| {
+            g["include-all"].as_bool() == Some(true)
+                || g["include-all-proxies"].as_bool() == Some(true)
+        };
+        let compatible = !sequence(&doc, "proxy-groups").iter().any(|g| {
+            dynamic(g)
+                && ["filter", "exclude-type"]
+                    .iter()
+                    .any(|k| g[*k].as_str().is_some_and(|s| !s.is_empty()))
+        });
+        let mut ordered: Vec<_> = sequence(&doc, "proxies")
+            .iter()
+            .filter_map(|n| n["name"].as_str().map(str::to_owned))
+            .collect();
+        ordered.sort_unstable();
+        let mut pooled = Vec::new();
         let root = doc.as_mapping_mut().ok_or(Error::InvalidProfile)?;
         let nodes = root
             .get_mut("proxies")
             .and_then(Value::as_sequence_mut)
             .ok_or(Error::InvalidProfile)?;
-        for node in nodes {
-            if !node["name"]
-                .as_str()
-                .is_some_and(|name| targets.contains(name))
-            {
-                continue;
+        nodes.retain_mut(|node| {
+            if !node["name"].as_str().is_some_and(|n| targets.contains(n)) {
+                return true;
             }
-            node["dialer-proxy"] = TRANSPORT.into();
-            // A pooled AnyTLS connection would bypass the dialer after a
-            // path change, including the first request after waking up.
             if node["type"].as_str() == Some("anytls") {
+                if compatible && node["disable-reuse"].as_bool() != Some(true) {
+                    pooled.push(node.clone());
+                    return false;
+                }
                 node["disable-reuse"] = true.into();
             }
-        }
+            node["dialer-proxy"] = TRANSPORT.into();
+            true
+        });
         let providers = self.add_provider(root)?;
         add_selector(root, providers, global)?;
+        if !pooled.is_empty() {
+            let groups = root
+                .get_mut("proxy-groups")
+                .and_then(Value::as_sequence_mut)
+                .ok_or(Error::InvalidProfile)?;
+            for g in groups.iter_mut().filter(|g| dynamic(g)) {
+                let mut names = sequence(g, "proxies").to_vec();
+                names.extend(ordered.iter().cloned().map(Value::from));
+                g["proxies"] = Value::Sequence(names);
+                g["include-all-proxies"] = false.into();
+            }
+            pool::install(root, self, pooled)?;
+        }
         yaml_serde::to_string(&doc)
             .map(String::into_bytes)
             .map_err(|_| Error::ConfigurationSerialization)
@@ -223,19 +258,28 @@ rules: [ 'DOMAIN,example.test,DIRECT', 'MATCH,Nested' ]
         assert_eq!(base["rules"], projected["rules"]);
         assert_eq!(base["proxy-groups"][0], projected["proxy-groups"][0]);
         assert_eq!(base["proxy-groups"][1], projected["proxy-groups"][1]);
-        let mut first = projected["proxies"][0].clone();
-        assert_eq!(first["dialer-proxy"], TRANSPORT);
-        assert_eq!(first["disable-reuse"], true);
-        first.as_mapping_mut().unwrap().remove("dialer-proxy");
-        first.as_mapping_mut().unwrap().remove("disable-reuse");
-        assert_eq!(first, base["proxies"][0]);
+        let ids = pool::pair(&projected, "Edge").unwrap();
+        let provider = pool::provider("Edge");
+        for (i, path) in [pool::HOME, pool::DESK].iter().enumerate() {
+            let mut leaf = projected["proxy-providers"][provider.as_str()]["payload"][i].clone();
+            assert_eq!(leaf["dialer-proxy"], *path);
+            assert_eq!(leaf["name"].as_str(), Some(ids[i].as_str()));
+            assert_eq!(leaf["idle-session-timeout"], 60);
+            leaf.as_mapping_mut()
+                .unwrap()
+                .remove("idle-session-timeout");
+            leaf["name"] = "Edge".into();
+            leaf.as_mapping_mut().unwrap().remove("dialer-proxy");
+            assert_eq!(leaf, base["proxies"][0]);
+        }
         assert_eq!(
-            sequence(&projected, "proxies")[1..],
-            sequence(&base, "proxies")[1..]
+            sequence(&projected, "proxies"),
+            &sequence(&base, "proxies")[1..]
         );
         let groups = sequence(&projected, "proxy-groups");
         assert_eq!(groups[2]["use"][0], "Ext");
-        assert_eq!(groups[2]["include-all-proxies"], true);
+        assert_eq!(groups[2]["include-all-proxies"], false);
+        assert!(sequence(&groups[2], "proxies").iter().any(|v| v == "Edge"));
         assert_eq!(groups[3]["name"], "GLOBAL");
         assert!(
             !sequence(&groups[3], "proxies")
@@ -244,6 +288,36 @@ rules: [ 'DOMAIN,example.test,DIRECT', 'MATCH,Nested' ]
         );
         assert_eq!(groups[4]["hidden"], true);
         assert_eq!(groups[4]["use"][0], ADAPTER);
+    }
+
+    #[test]
+    fn respect_explicit_opt_out_and_filtered_dynamic_membership() {
+        for explicit in [true, false] {
+            let mut base = sample();
+            if explicit {
+                base["proxies"][0]["disable-reuse"] = true.into();
+            } else {
+                base["proxy-groups"][2]["filter"] = "^Ed".into();
+            }
+            let projected = apply(&options(), &base).unwrap();
+            assert_eq!(projected["proxies"][0]["disable-reuse"], true);
+            assert!(pool::pair(&projected, "Edge").is_none());
+        }
+    }
+
+    #[test]
+    fn each_leaf_owns_two_instances_even_for_shared_addresses() {
+        let mut base = sample();
+        let mut second = base["proxies"][0].clone();
+        second["name"] = "Other".into();
+        base["proxies"][1] = second;
+        let projected = apply(&options(), &base).unwrap();
+        let first = pool::pair(&projected, "Edge").unwrap();
+        let other = pool::pair(&projected, "Other").unwrap();
+        assert_ne!(first, other);
+        assert_ne!(first[0], first[1]);
+        base["proxies"][1]["name"] = pool::HOME.into();
+        assert!(matches!(apply(&options(), &base), Err(Error::PeerConflict)));
     }
 
     #[test]
