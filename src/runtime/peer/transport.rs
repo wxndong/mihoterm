@@ -24,7 +24,7 @@ pub(super) type Target = (String, u16);
 
 #[derive(Default, Clone)]
 pub(super) struct Routes {
-    allowed: Arc<BTreeMap<Target, String>>,
+    pub(super) allowed: Arc<BTreeMap<Target, String>>,
     pub nodes: Arc<BTreeMap<String, Target>>,
     managed_dns: bool,
     ipv6: bool,
@@ -104,7 +104,7 @@ fn denied() -> io::Error {
 }
 
 // RFC 1928 CONNECT + RFC 1929 user/password. No BIND or UDP association.
-async fn authorize(s: &mut TcpStream, key: &str) -> io::Result<Target> {
+pub(super) async fn authorize(s: &mut TcpStream, key: &str) -> io::Result<Target> {
     let mut greeting = [0; 3];
     s.read_exact(&mut greeting).await?;
     if greeting != [5, 1, 2] {
@@ -173,38 +173,6 @@ impl Route {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
-    async fn connect(&self, host: &str, port: u16) -> io::Result<UnixStream> {
-        let mut wire = link::connect(&self.socket).await?;
-        let mut req = vec![5, 1, 0];
-        match host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => {
-                req.push(1);
-                req.extend(ip.octets());
-            }
-            Ok(IpAddr::V6(ip)) => {
-                req.push(4);
-                req.extend(ip.octets());
-            }
-            Err(_) => {
-                let domain = normalize(host);
-                let n = u8::try_from(domain.len()).map_err(|_| denied())?;
-                if n == 0 || !domain.is_ascii() {
-                    return Err(denied());
-                }
-                req.extend([3, n]);
-                req.extend(domain.as_bytes());
-            }
-        }
-        req.extend(port.to_be_bytes());
-        wire.write_all(&req).await?;
-        let mut result = [0; 10];
-        wire.read_exact(&mut result).await?;
-        if result[..4] != [5, 0, 0, 1] {
-            return Err(io::ErrorKind::ConnectionRefused.into());
-        }
-        Ok(wire)
-    }
-
     pub async fn forward(mut self, mut stream: TcpStream) -> io::Result<()> {
         stream.set_nodelay(true)?;
         let target = timeout(
@@ -217,8 +185,11 @@ impl Route {
 
         let accepted = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         if self.plan.path == NetworkPath::Desktop {
-            if let Ok(Ok(mut wire)) =
-                timeout(Duration::from_secs(2), self.connect(host, target.1)).await
+            if let Ok(Ok((mut wire, _))) = timeout(
+                Duration::from_secs(2),
+                connect(&self.socket, host, target.1),
+            )
+            .await
             {
                 stream.write_all(&accepted).await?;
                 let _transfer = self.activity.open(target, true);
@@ -239,4 +210,39 @@ impl Route {
         copy_bidirectional(&mut stream, &mut direct).await?;
         Ok(())
     }
+}
+pub(super) async fn connect(
+    socket: &Path,
+    host: &str,
+    port: u16,
+) -> io::Result<(UnixStream, [u8; 6])> {
+    let mut wire = link::connect(socket).await?;
+    let mut req = vec![5, 1, 0];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            req.push(1);
+            req.extend(ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            req.push(4);
+            req.extend(ip.octets());
+        }
+        Err(_) => {
+            let domain = normalize(host);
+            let n = u8::try_from(domain.len()).map_err(|_| denied())?;
+            if n == 0 || !domain.is_ascii() {
+                return Err(denied());
+            }
+            req.extend([3, n]);
+            req.extend(domain.as_bytes());
+        }
+    }
+    req.extend(port.to_be_bytes());
+    wire.write_all(&req).await?;
+    let mut result = [0; 10];
+    wire.read_exact(&mut result).await?;
+    if result[..4] != [5, 0, 0, 1] {
+        return Err(io::ErrorKind::ConnectionRefused.into());
+    }
+    Ok((wire, result[4..].try_into().map_err(|_| denied())?))
 }

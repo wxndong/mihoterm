@@ -603,7 +603,7 @@ fn spawn_managed_child(
         .map_err(|_| RuntimeError::Launch)
 }
 
-fn child_wrapper_command(
+pub(super) fn child_wrapper_command(
     launcher: &Path,
     executable: &Path,
     home: &Path,

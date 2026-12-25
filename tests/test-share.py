@@ -179,6 +179,23 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dns.await_args.args[0], "entry.example.")
             connect.assert_awaited_once_with(ipaddress.ip_address("1.1.1.1"),443,"en1")
 
+    async def test_https_feedback_is_bounded_and_cannot_inject_ips(self):
+        desktop = share.Desktop()
+        key = ("en1", "entry.example", 443)
+        a, b = map(ipaddress.ip_address, ("1.1.1.1", "8.8.8.8"))
+        with patch.object(share.time, "monotonic", return_value=10) as clock:
+            desktop.tickets[b"ticket"] = (20, key, a)
+            desktop.feedback(b"ticket", False)
+            desktop.feedback(b"ticket", True)
+            self.assertEqual(desktop.candidates(key, [a, b]), [b, a])
+            desktop.tickets[b"second"] = (20, key, b)
+            desktop.feedback(b"second", True)
+            clock.return_value = 150
+            self.assertEqual(desktop.candidates(key, [a, b]), [b, a])
+            self.assertEqual(desktop.candidates(key, [a]), [a])
+            clock.return_value = 311
+            self.assertEqual(desktop.candidates(key, [a, b]), [a, b])
+
     async def test_forward_only_numeric_public_endpoint(self):
         desktop = share.Desktop()
         desktop.interface = "en1"

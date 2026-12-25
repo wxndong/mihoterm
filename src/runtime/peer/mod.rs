@@ -7,6 +7,7 @@ mod enrollment;
 mod guard;
 mod link;
 mod projection;
+mod recovery;
 mod supervisor;
 mod transport;
 
@@ -36,7 +37,14 @@ const PATH_FILE: &str = "peer-path.json";
 /// transport. The old owner keeps its listener, lock and SSH lease until
 /// its streams finish. The managed session and runtime.yaml remain shared.
 pub(super) fn workspace(root: &Path) -> Result<PathBuf, Error> {
-    let path = root.join("peer.d");
+    // A live v0.2.1 watcher already owns peer.d. A staged upgrade must
+    // never move its lock or socket out from under active connections.
+    let next = root.join("peer-v2.d");
+    let path = match fs::symlink_metadata(&next) {
+        Ok(_) => next,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => root.join("peer.d"),
+        Err(_) => return Err(Error::PeerDirectory),
+    };
     match fs::symlink_metadata(&path) {
         Ok(m)
             if m.is_dir()

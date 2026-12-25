@@ -50,6 +50,13 @@ versions, and SHA-256 values are reviewed in `packaging/mihomo-assets.tsv`.
 Standard data commits and SHA-256 values are reviewed in
 `packaging/geodata-assets.tsv`.
 
+## Upgrading a watcher that already uses peer.d
+
+For a live upgrade from v0.2.1 or the v0.2.2 preview, follow the procedure
+below using `peer-v2.d` in place of `peer.d` for the new watcher. Create
+both private directories before starting it. Leave the older directories
+and watchers in place until transfers finish. Fresh installs need neither.
+
 ## Upgrading an active v0.2.0 watcher
 
 For a live handoff, keep the previous watcher and desktop running. Before

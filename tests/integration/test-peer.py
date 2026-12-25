@@ -314,12 +314,13 @@ def test_peer(base, binary, core, legacy, previous=None):
             direct = stack.enter_context(stream())
             ping(direct, b"server")
             cli[0] = str(binary)
-            slot = state / "peer.d"
+            slot_name = "peer-v2.d" if os.environ.get("MIHOTERM_TEST_SECOND_SLOT") else "peer.d"
+            slot = state / slot_name
             slot.symlink_to(state)
             run("network", "directory", ok=False)
             slot.unlink()
             slot.mkdir(mode=0o700)
-            (Path(rec["runtime_dir"]) / "peer.d").mkdir(mode=0o700)
+            (Path(rec["runtime_dir"]) / slot_name).mkdir(mode=0o700)
             start_watcher()
             revision = json.loads(run("network", "inspect"))["revision"]
             run("network", "pair", "--revision", revision, "--node", "One")
