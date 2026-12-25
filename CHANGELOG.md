@@ -18,7 +18,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- Warm each pool with concurrent checks. Request early checks on stalled
+- Keep warming the server during desktop backoff. Request early checks on stalled
   uploads and report per-path results, with optional transport timings.
 - Exercise silent upstreams, live SSH with rejected dials, idle replacement
   and held transfers against a local AnyTLS server.

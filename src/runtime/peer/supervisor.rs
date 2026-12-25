@@ -139,6 +139,8 @@ impl Bridge {
         let mut reconciled = Instant::now();
         let mut paths = None;
         let mut checks = JoinSet::new();
+        let mut reserve = JoinSet::new();
+        let mut warmed = Instant::now();
         let mut focus: Option<String> = None;
         let mut index = 0usize;
         let mut enabled = false;
@@ -155,6 +157,7 @@ impl Bridge {
                     if changed || enabled != requested {
                         health = Health::default();
                         focus = None;
+                        reserve.abort_all();
                         checks.abort_all();
                         enabled = requested;
                         let _ = fs::remove_file(control.join("peer-health.json"));
@@ -164,6 +167,7 @@ impl Bridge {
                     let current = self.activity.snapshot(&plan.routes.nodes);
                     let alive = enabled && !plan.routes.is_empty() && link::alive(&self.socket).await;
                     if !alive {
+                        reserve.abort_all();
                         checks.abort_all();
                     }
                     let ready = health.observe(alive);
@@ -175,9 +179,11 @@ impl Bridge {
                     } else {
                         NetworkPath::Fallback
                     };
-                    if ready && checks.is_empty() && health.due()
-                        && let Some(node) = focus.clone().or(candidate)
+                    let target = focus.clone().or(candidate);
+                    if ready && checks.is_empty() && reserve.is_empty() && health.due()
+                        && let Some(node) = target.clone()
                     {
+                        warmed = Instant::now();
                         let socket = self.socket.clone();
                         let dir = runtime.to_owned();
                         let snapshot = plan.clone();
@@ -187,6 +193,21 @@ impl Bridge {
                             (node, scores, snapshot.is_current(&dir))
                         });
                     }
+                    // Replenish the active server pool even when desktop
+                    // recovery is deliberately paused. Never touch the
+                    // draining client or count these as admission checks.
+                    if ready && plan.path == NetworkPath::Fallback
+                        && checks.is_empty() && reserve.is_empty()
+                        && health.reserve_due(warmed.elapsed())
+                        && let Some(node) = target.filter(|n| plan.routes.pools.contains(n))
+                    {
+                        let api = client.clone();
+                        warmed = Instant::now();
+                        reserve.spawn(async move {
+                            let [home, _] = super::pool::members(&node);
+                            super::recovery::probe_pool(&api, &node, &home, None).await
+                        });
+                    }
                     if paths.as_ref() != Some(&current)
                         && let Ok(bytes) = serde_json::to_vec(&current)
                         && replace_private(&control.join(activity::FILE), &bytes).is_ok()
@@ -194,6 +215,7 @@ impl Bridge {
                         paths = Some(current);
                     }
                 }
+                _ = reserve.join_next(), if !reserve.is_empty() => continue,
                 Some(signal) = failures.recv() => {
                     if plan.path == NetworkPath::Desktop && plan.is_current(runtime) {
                         if let Signal::Pending(node) = &signal {
@@ -421,6 +443,9 @@ impl Health {
             self.drain = Some(Instant::now() + super::pool::DRAIN);
         }
     }
+    fn reserve_due(&self, elapsed: Duration) -> bool {
+        !self.admitted && !self.due() && elapsed >= Duration::from_secs(12)
+    }
     fn due(&self) -> bool {
         if self.drain.is_some_and(|t| Instant::now() < t) {
             return false;
@@ -472,6 +497,9 @@ mod tests {
         assert!(h.admitted);
         h.evaluate(weak);
         assert!(!h.admitted && h.drain.is_some());
+        assert!(!h.reserve_due(Duration::from_secs(11)));
+        assert!(h.reserve_due(Duration::from_secs(12)));
+        assert!(!h.due());
         h.observe(false);
         h.observe(true);
         h.observe(true);

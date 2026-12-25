@@ -91,7 +91,7 @@ pub(super) struct Scores {
     pub elapsed_ms: u64,
 }
 
-async fn probe_pool(
+pub(super) async fn probe_pool(
     client: &ApiClient,
     node: &str,
     member: &str,

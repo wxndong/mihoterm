@@ -122,7 +122,9 @@ This observation never authorizes closing an application connection.
 The generated profile sets a 45-second idle timeout, an eight-second sweep
 and zero pinned idle sessions. After repeated comparative failures the
 watcher leaves the desktop pool unused for at least 58 seconds before
-probing it again. Mihomo retires idle sessions, including healthy idle ones.
+probing it again. While SSH remains ready during backoff, the watcher
+replenishes the server pool about every 12 seconds. Those probes never
+admit the desktop. Mihomo retires idle sessions, including healthy idle ones.
 A stream still in use stays under the core's control. The controller does
 not expose a per-session mapping back to application requests. The source
 profile is unchanged.

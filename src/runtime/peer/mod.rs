@@ -40,7 +40,7 @@ const PATH_FILE: &str = "peer-path.json";
 /// its streams finish. The managed session and runtime.yaml remain shared.
 pub(super) fn workspace(root: &Path) -> Result<PathBuf, Error> {
     // Upgrade slots isolate each new watcher from leases that are draining.
-    for slot in ["peer-health.d", "peer-pools.d", "peer-v2.d", "peer.d"] {
+    for slot in ["peer-recovery.d", "peer-pools.d", "peer-v2.d", "peer.d"] {
         let path = root.join(slot);
         match fs::symlink_metadata(&path) {
             Ok(m)
